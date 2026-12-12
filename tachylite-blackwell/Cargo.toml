@@ -1,0 +1,22 @@
+[package]
+name = "tachylite-blackwell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+cuda = []
+qwen4-native = ["cuda"]
+
+[dependencies]
+tachylite-backend-api = { path = "../tachylite-backend-api" }
+thiserror.workspace = true
+
+[[example]]
+name = "probe"
+required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_tokens"
+required-features = ["qwen4-native"]
