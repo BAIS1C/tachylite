@@ -16,4 +16,4 @@ The native Windows build requires Visual Studio C++ tools, CMake, Ninja, a compa
 
 The repository carries the MIT license and upstream attribution in THIRD_PARTY_NOTICES.md. Preserve upstream notices when distributing native builds. See [Basalt](https://github.com/jesdga95/basalt) and the [Everywear R3 binary release](https://github.com/BAIS1C/everywear-releases/releases/tag/everywear-tachylite-runtime-v0.1.50-r3).
 
-Source extraction prepared by Codex Desktop, GPT-6.
+Anti Gravity, Neon 4, and Codex Desktop (GPT-6) contributed to the Tachylite source extraction.
