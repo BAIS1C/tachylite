@@ -1,5 +1,26 @@
 # Third-party notices
 
+## Tachylite v2.1 native engine (Basalt v0.11.0, all 10 families)
+
+`engine/tachylite_native.dll` links the source and CUDA kernels of an unmodified, pinned Basalt
+checkout through Tachylite's attach seam (`attach.cmake`, `bridge.cpp`). Built with
+`BASALT_MODELS=all` and `CMAKE_CUDA_ARCHITECTURES=120-real`.
+
+- Upstream: jesdga95/basalt
+- Version: v0.11.0
+- Commit: 14a54d72362ff3c92d15acc19fd3054cf20bc3b6
+- Distributed with: `notices/Basalt-LICENSE` (MIT, reproduced below) and
+  `notices/Basalt-THIRD_PARTY_LICENSES`, copied from that checkout.
+- `data/profiles/*.prof` are Basalt's own profile files from the same checkout.
+
+`engine/tachylite_native.dll` links `cudart_static` (the NVIDIA CUDA 13.5 runtime) statically
+and loads `engine/cublas64_13.dll` and `engine/cublasLt64_13.dll` dynamically at runtime via
+Basalt's `cublas_library.cpp` (`LoadLibraryExW` from the `engine/` directory). Both the statically
+linked CUDA runtime code and the redistributed cuBLAS DLLs are covered by the NVIDIA CUDA Toolkit
+EULA in `notices/NVIDIA-CUDA-LICENSE`.
+
+## Earlier waves
+
 Tachylite 0.1.50 W1A contains standalone clean-room Rust host crates
 anchored on the Basalt v0.7.2 contract. It contains no vendored Basalt
 source or linked Basalt code in this wave.
@@ -8,7 +29,6 @@ source or linked Basalt code in this wave.
 - Version: v0.7.2
 - Commit: c696074aa19b348df8efcdf2ce5da31f3a61293e
 - Annotated tag object: a8e988c6af9fda55c7523121939009d3ec6c7980
-- Notice prepared by OpenAI Codex, GPT-6.
 
 
 MIT License

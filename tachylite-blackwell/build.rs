@@ -4,6 +4,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=TACHYLITE_CUDA_TOOLKIT");
     println!("cargo:rerun-if-env-changed=TACHYLITE_QWEN4_LIBRARY_DIR");
+    println!("cargo:rerun-if-env-changed=TACHYLITE_NATIVE_LIBRARY_DIR");
     println!("cargo:rerun-if-changed=src/probe.cu");
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
@@ -48,5 +49,18 @@ fn main() {
         );
         println!("cargo:rustc-link-search=native={}", library.display());
         println!("cargo:rustc-link-lib=dylib=tachylite_qwen4");
+    }
+    if std::env::var_os("CARGO_FEATURE_NATIVE_V2").is_some() {
+        let library = PathBuf::from(
+            std::env::var_os("TACHYLITE_NATIVE_LIBRARY_DIR")
+                .or_else(|| std::env::var_os("TACHYLITE_QWEN4_LIBRARY_DIR"))
+                .expect("set TACHYLITE_NATIVE_LIBRARY_DIR to the native Tachylite build output"),
+        );
+        println!(
+            "cargo:rerun-if-changed={}",
+            library.join("tachylite_native.lib").display()
+        );
+        println!("cargo:rustc-link-search=native={}", library.display());
+        println!("cargo:rustc-link-lib=dylib=tachylite_native");
     }
 }

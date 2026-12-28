@@ -68,6 +68,7 @@ pub struct ManagedOptions {
     pub prefill: std::num::NonZeroU32,
     pub direct_ple: bool,
     pub expert_cache: Option<std::num::NonZeroU32>,
+    pub vram_reserve_mib: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -253,7 +254,10 @@ pub fn with_managed_session<T>(
     with_session(
         model,
         Placement::Single { gpu_uuid },
-        Tuning::default(),
+        Tuning {
+            vram_reserve_mib: options.vram_reserve_mib,
+            ..Tuning::default()
+        },
         context,
         false,
         Some(options),

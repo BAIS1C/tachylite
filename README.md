@@ -1,19 +1,46 @@
 # Tachylite
 
-Tachylite is a Rust inference runtime. Its Windows Blackwell backend runs Qwen4 through native code and CUDA kernels from Basalt v0.7.2 (commit c696074aa19b348df8efcdf2ce5da31f3a61293e). Tachylite supplies the Rust server, backend interfaces, session ownership and residency planning. The portable crate has a separate CPU GGUF implementation.
+Tachylite is a standalone MIT-licensed Rust inference runtime for local LLMs. It provides a six-crate workspace covering model architecture metadata, 3-tier GPU/RAM/SSD residency planning, backend admission contracts, a native Windows Blackwell CUDA backend, a portable non-Blackwell backend, and a local OpenAI-compatible HTTP/SSE server.
 
-This repository contains the six-crate engine workspace from the Everywear 0.1.50 R3 source snapshot 43c863f3d208be3ade663249e75c9acef1230e09. Everywear packages its desktop adapter and signed catalog separately. Model weights and NVIDIA redistributables are separate downloads.
+## Architecture
+
+- **`tachylite-core`** — Architecture definitions, KV geometry calculations, and typed runtime options.
+- **`tachylite-residency`** — Deterministic 3-tier (`FullGpu`, `HostRamPin`, `DiskStream`) expert and KV residency planner with trace replay.
+- **`tachylite-backend-api`** — Hardware admission rules, session contracts, and parity tests.
+- **`tachylite-blackwell`** — Native Windows Blackwell (`sm_120`) C++/CUDA attach seam against an unmodified, pinned [Basalt](https://github.com/jesdga95/basalt) donor (`v0.11.0`, commit `14a54d72362ff3c92d15acc19fd3054cf20bc3b6`), with `BASALT_MODELS=all` covering 10 compiled families (`qwen4exp`, `qwen35`/`qwen35moe`, `deepseek41`, `inkling2`, `gemma4`, `museglimmer`, `mistral5`, `ernie55`, `glm5next`, `hy4flash`).
+- **`tachylite-portable`** — Portable non-Blackwell backend crate.
+- **`tachylite-server`** — Localhost HTTP/SSE server (`POST /v1/chat/completions`, `GET /v1/status`, `POST /v1/vram`, `POST /v1/kv/trim`), constant-time bearer auth, Muse Glimmer / DeepSeek DSML / Qwen tool & thinking parsers, and dynamic VRAM reservation handoff.
+
+### Upstream Donor Policy
+
+Tachylite keeps upstream native donors unmodified and pinned by commit hash. All runtime ownership, residency planning, API surfaces, parsers, and telemetry live in the Rust workspace crates so upstream upgrades require adapting only the thin native attach seam (`attach.cmake` and `bridge.cpp`).
+
+### Qualification Honesty
+
+Compiling all 10 Basalt `v0.11.0` model families is not a claim that all 10 families have passed live multi-card qualification. See [BENCHMARKS.md](BENCHMARKS.md) for the exact models, hardware, and smoke receipts verified so far.
 
 ## Development
 
-Use Rust with edition 2024 support. Run the CPU-side core, residency and contract tests with:
+Use Rust with edition 2024 support. Run the workspace unit and contract tests with:
 
-    cargo test --locked -p tachylite-core -p tachylite-residency -p tachylite-backend-api
+```bash
+cargo test --locked --workspace
+```
 
-The native Windows build requires Visual Studio C++ tools, CMake, Ninja, a compatible CUDA 13 toolkit, and the clean pinned Basalt checkout. Run tachylite-blackwell/native/build.ps1 with -BasaltSource, -BuildDirectory and -CudaToolkit. Point TACHYLITE_CUDA_TOOLKIT at that toolkit and TACHYLITE_QWEN4_LIBRARY_DIR at the directory containing the generated import library. Build the server with:
+### Native Windows Blackwell Build (`tachylite-blackwell`)
 
-    cargo build --release --locked -p tachylite-server --features native-qwen4
+Requires Visual Studio C++ build tools, CMake, Ninja, CUDA 13.5 toolkit, and a clean pinned checkout of Basalt `v0.11.0` (`14a54d72362ff3c92d15acc19fd3054cf20bc3b6`).
 
-The repository carries the MIT license and upstream attribution in THIRD_PARTY_NOTICES.md. Preserve upstream notices when distributing native builds. See [Basalt](https://github.com/jesdga95/basalt) and the [Everywear R3 binary release](https://github.com/BAIS1C/everywear-releases/releases/tag/everywear-tachylite-runtime-v0.1.50-r3).
+Run `tachylite-blackwell/native/build.ps1` with `-BasaltSource`, `-BuildDirectory`, and `-CudaToolkit`. Point `TACHYLITE_CUDA_TOOLKIT` at that toolkit and `TACHYLITE_V2_LIBRARY_DIR` at the generated import library directory, then build the server:
 
-Anti Gravity, Neon 4, and Codex Desktop (GPT-6) contributed to the Tachylite source extraction.
+```bash
+cargo build --release --locked -p tachylite-server --features native-v2
+```
+
+Native builds link `cudart_static` statically and load `cublas64_13.dll` and `cublasLt64_13.dll` dynamically from the engine directory. Model weights and NVIDIA redistributables are separate downloads.
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Preserve upstream notices when distributing native builds.
+
+— BAIS1C

@@ -8,10 +8,15 @@ publish.workspace = true
 [features]
 cuda = []
 qwen4-native = ["cuda"]
+native-v2 = ["cuda"]
 
 [dependencies]
+serde.workspace = true
 tachylite-backend-api = { path = "../tachylite-backend-api" }
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [[example]]
 name = "probe"
