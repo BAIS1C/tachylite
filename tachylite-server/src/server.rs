@@ -1,4 +1,7 @@
-#[cfg(any(feature = "native-v2", feature = "native-qwen4"))]
+#[cfg(any(
+    feature = "portable",
+    all(windows, any(feature = "native-v2", feature = "native-qwen4"))
+))]
 use crate::launch::LaunchConfig;
 #[cfg(feature = "native-v2")]
 use crate::parsers::{ParsedToolCall, StreamDelta, StreamParser, parse_assistant_output};
@@ -13,13 +16,21 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
-#[cfg(any(test, feature = "native-v2", feature = "native-qwen4"))]
+#[cfg(any(
+    test,
+    feature = "portable",
+    all(windows, any(feature = "native-v2", feature = "native-qwen4"))
+))]
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use subtle::ConstantTimeEq;
 use tachylite_blackwell::v2::{SamplingConfigV2, TelemetryV2};
-#[cfg(any(test, feature = "native-v2", feature = "native-qwen4"))]
+#[cfg(any(
+    test,
+    feature = "portable",
+    all(windows, any(feature = "native-v2", feature = "native-qwen4"))
+))]
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
@@ -53,42 +64,80 @@ pub(crate) fn build_router(server: Arc<Server>) -> Router {
         .route("/capabilities", get(capabilities))
         .route("/v1/residency", get(residency))
         .route("/v1/status", get(status))
-        .route("/v1/vram", post(vram))
+        .route("/v1/vram", get(vram_status).post(vram))
         .route("/v1/kv/trim", post(kv_trim))
         .route("/v1/chat/completions", post(chat))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(server)
 }
 
-#[cfg(any(feature = "native-v2", feature = "native-qwen4"))]
+#[cfg(any(
+    feature = "portable",
+    all(windows, any(feature = "native-v2", feature = "native-qwen4"))
+))]
 pub(crate) async fn run() -> io::Result<()> {
     let launch = LaunchConfig::parse(std::env::args_os().skip(1)).map_err(io::Error::other)?;
-    let gpu_uuid = std::env::var("EVERYWEAR_GPU_UUID_PIN")
-        .map_err(|_| io::Error::other("missing managed GPU UUID pin"))?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, launch.port)).await?;
-    let (requests, queue) = mpsc::channel::<Work>(1);
-    let loaded = Arc::new(AtomicBool::new(false));
-    let supports_v2 = cfg!(feature = "native-v2");
-    let backend_name = if supports_v2 {
-        "native-v2"
-    } else {
-        "native-qwen4"
-    };
-    let server = Arc::new(Server {
-        bearer: launch.bearer.clone(),
-        context: launch.context as usize,
-        gpu_uuid: gpu_uuid.clone(),
-        backend_name,
-        supports_v2_features: supports_v2,
-        loaded: Arc::clone(&loaded),
-        requests,
-    });
+    #[cfg(feature = "portable")]
+    if launch.strata_bin.is_some() {
+        let gpu_uuid =
+            std::env::var("EVERYWEAR_GPU_UUID_PIN").unwrap_or_else(|_| "portable".into());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, launch.port)).await?;
+        let (requests, queue) = mpsc::channel::<Work>(1);
+        let loaded = Arc::new(AtomicBool::new(false));
+        let server = Arc::new(Server {
+            bearer: launch.bearer.clone(),
+            context: launch.context as usize,
+            gpu_uuid,
+            backend_name: "portable-strata",
+            supports_v2_features: true,
+            loaded: Arc::clone(&loaded),
+            requests,
+        });
+        let mut worker = crate::portable_worker::spawn_worker(launch, loaded, queue);
+        let routes = build_router(server);
+        return tokio::select! {
+            result = axum::serve(listener, routes) => result,
+            result = &mut worker => result.map_err(io::Error::other)?,
+        };
+    }
 
-    let mut worker = spawn_worker(launch, gpu_uuid, loaded, queue);
-    let routes = build_router(server);
-    tokio::select! {
-        result = axum::serve(listener, routes) => result,
-        result = &mut worker => result.map_err(io::Error::other)?,
+    #[cfg(all(windows, any(feature = "native-v2", feature = "native-qwen4")))]
+    {
+        let gpu_uuid = std::env::var("EVERYWEAR_GPU_UUID_PIN")
+            .map_err(|_| io::Error::other("missing managed GPU UUID pin"))?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, launch.port)).await?;
+        let (requests, queue) = mpsc::channel::<Work>(1);
+        let loaded = Arc::new(AtomicBool::new(false));
+        let supports_v2 = cfg!(feature = "native-v2");
+        let backend_name = if supports_v2 {
+            "native-v2"
+        } else {
+            "native-qwen4"
+        };
+        let server = Arc::new(Server {
+            bearer: launch.bearer.clone(),
+            context: launch.context as usize,
+            gpu_uuid: gpu_uuid.clone(),
+            backend_name,
+            supports_v2_features: supports_v2,
+            loaded: Arc::clone(&loaded),
+            requests,
+        });
+
+        let mut worker = spawn_worker(launch, gpu_uuid, loaded, queue);
+        let routes = build_router(server);
+        tokio::select! {
+            result = axum::serve(listener, routes) => result,
+            result = &mut worker => result.map_err(io::Error::other)?,
+        }
+    }
+
+    #[cfg(not(all(windows, any(feature = "native-v2", feature = "native-qwen4"))))]
+    {
+        let _ = launch;
+        Err(io::Error::other(
+            "portable mode requires --strata-bin <path> and a .gguf model",
+        ))
     }
 }
 
@@ -132,6 +181,10 @@ fn spawn_worker(
                             .set_vram_reserve(vram_reserve_mib)
                             .map_err(|e| format!("vram reserve failed: {e}"));
                         let _ = reply.send(res);
+                    }
+                    #[cfg(feature = "portable")]
+                    Work::VramQuery { reply, .. } => {
+                        let _ = reply.send(Err("vram query requires portable backend".into()));
                     }
                     Work::KvTrim { positions, reply } => {
                         let res = session
@@ -400,6 +453,10 @@ fn spawn_worker(
                         Work::Vram { reply, .. } => {
                             let _ = reply.send(Err("vram reserve adjustment requires native-v2".into()));
                         }
+                        #[cfg(feature = "portable")]
+                        Work::VramQuery { reply, .. } => {
+                            let _ = reply.send(Err("vram query requires portable backend".into()));
+                        }
                         Work::KvTrim { reply, .. } => {
                             let _ = reply.send(Err("kv trim requires native-v2".into()));
                         }
@@ -560,7 +617,7 @@ async fn capabilities(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
         "service": ALIAS,
         "backend": server.backend_name,
         "backendVersion": env!("CARGO_PKG_VERSION"),
-        "target": "nvidia-blackwell",
+        "target": if server.backend_name == "portable-strata" { "portable" } else { "nvidia-blackwell" },
         "chat": true,
         "stream": true,
         "images": false,
@@ -634,6 +691,49 @@ async fn status(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
 #[derive(Deserialize)]
 struct VramRequest {
     vram_reserve_mib: i64,
+    #[cfg(feature = "portable")]
+    #[serde(default)]
+    device: Option<u32>,
+}
+
+async fn vram_status(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
+    if !server.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !server.loaded.load(Ordering::Acquire) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    #[cfg(feature = "portable")]
+    if server.backend_name == "portable-strata" {
+        let (reply, rx) = oneshot::channel();
+        match server.requests.try_send(Work::VramQuery {
+            reserve_mib: None,
+            device: None,
+            reply,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        return match rx.await {
+            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Err(msg)) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": msg}})),
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"error": {"message": "GET /v1/vram requires portable-strata"}})),
+    )
+        .into_response()
 }
 
 async fn vram(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Bytes) -> Response {
@@ -648,6 +748,32 @@ async fn vram(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
     };
     if req.vram_reserve_mib < 0 || req.vram_reserve_mib > MAX_VRAM_RESERVE_MIB {
         return bad_request("vram_reserve_mib out of range");
+    }
+    #[cfg(feature = "portable")]
+    if server.backend_name == "portable-strata" {
+        let (reply, rx) = oneshot::channel();
+        match server.requests.try_send(Work::VramQuery {
+            reserve_mib: Some(req.vram_reserve_mib as u32),
+            device: req.device,
+            reply,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        return match rx.await {
+            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Err(msg)) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": msg}})),
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
     }
     let (reply, rx) = oneshot::channel();
     match server.requests.try_send(Work::Vram {
@@ -772,8 +898,11 @@ struct ChatTemplateOptions {
 pub(crate) struct NormalizedMessage {
     pub(crate) role: String,
     pub(crate) content: String,
+    #[cfg_attr(not(feature = "native-v2"), allow(dead_code))]
     pub(crate) reasoning_content: Option<String>,
+    #[cfg_attr(not(feature = "native-v2"), allow(dead_code))]
     pub(crate) tool_calls_json: Option<String>,
+    #[cfg_attr(not(feature = "native-v2"), allow(dead_code))]
     pub(crate) name: Option<String>,
 }
 
@@ -781,7 +910,9 @@ pub(crate) struct ChatWork {
     pub(crate) messages: Vec<NormalizedMessage>,
     pub(crate) max_tokens: usize,
     pub(crate) sampling: SamplingConfigV2,
+    #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
     pub(crate) enable_thinking: bool,
+    #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
     pub(crate) tools: Option<Vec<Value>>,
     pub(crate) accepted: oneshot::Sender<Result<(), &'static str>>,
     pub(crate) events: mpsc::Sender<ChatEvent>,
@@ -796,15 +927,24 @@ pub(crate) enum Work {
         vram_reserve_mib: i64,
         reply: oneshot::Sender<Result<i64, String>>,
     },
+    #[cfg(feature = "portable")]
+    VramQuery {
+        reserve_mib: Option<u32>,
+        device: Option<u32>,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
     KvTrim {
+        #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
         positions: i64,
         reply: oneshot::Sender<Result<i64, String>>,
     },
 }
 
 pub(crate) enum ChatEvent {
+    #[cfg_attr(not(feature = "native-v2"), allow(dead_code))]
     Reasoning(String),
     Text(String),
+    #[cfg_attr(not(feature = "native-v2"), allow(dead_code))]
     ToolCall(ParsedToolCall),
     Complete {
         finish: &'static str,
@@ -955,7 +1095,17 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
     }
     match checked.await {
         Ok(Ok(())) => {}
-        Ok(Err(message)) => return bad_request(message),
+        Ok(Err(message)) => {
+            #[cfg(feature = "portable")]
+            if message == crate::portable_worker::MISSING_TOKENIZER_ERROR {
+                return (
+                    StatusCode::NOT_IMPLEMENTED,
+                    Json(json!({"error": {"message": message}})),
+                )
+                    .into_response();
+            }
+            return bad_request(message);
+        }
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 
@@ -1150,6 +1300,10 @@ mod tests {
                     } => {
                         slots = 8192 - (vram_reserve_mib / 256);
                         let _ = reply.send(Ok(slots));
+                    }
+                    #[cfg(feature = "portable")]
+                    Work::VramQuery { reply, .. } => {
+                        let _ = reply.send(Err("vram query requires portable backend".into()));
                     }
                     Work::KvTrim {
                         positions: _,
@@ -1413,5 +1567,88 @@ mod tests {
         assert!(sse_body.contains("\"tool_calls\""));
         assert!(sse_body.contains("\"finish_reason\":\"tool_calls\""));
         assert!(sse_body.contains("data: [DONE]"));
+    }
+
+    #[cfg(feature = "portable")]
+    #[tokio::test]
+    async fn portable_vram_endpoints_and_501_missing_tokenizer_work() {
+        let (requests, mut queue) = mpsc::channel::<Work>(8);
+        let loaded = Arc::new(AtomicBool::new(true));
+        let server = Arc::new(Server {
+            bearer: BEARER.into(),
+            context: 16_384,
+            gpu_uuid: "portable".into(),
+            backend_name: "portable-strata",
+            supports_v2_features: true,
+            loaded,
+            requests,
+        });
+
+        let _worker = tokio::spawn(async move {
+            while let Some(work) = queue.recv().await {
+                match work {
+                    Work::VramQuery {
+                        reserve_mib,
+                        device: _,
+                        reply,
+                    } => {
+                        let slots = reserve_mib.map_or(4096, |r| 8192 - r / 2);
+                        let _ = reply.send(Ok(json!({
+                            "expert_slots": slots,
+                            "vram_free_mib": 14_000,
+                            "per_device": [{"device": 0, "mapped_mib": 6144, "free_mib": 14_000}],
+                        })));
+                    }
+                    Work::Chat(chat_work) => {
+                        let _ = chat_work
+                            .accepted
+                            .send(Err(crate::portable_worker::MISSING_TOKENIZER_ERROR));
+                    }
+                    Work::KvTrim { reply, .. } => {
+                        let _ = reply.send(Err("kv trim unsupported".into()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (code, body) =
+            http_roundtrip(Arc::clone(&server), "GET", "/v1/vram", Some(BEARER), vec![]).await;
+        assert_eq!(code, StatusCode::OK);
+        let get_vram: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(get_vram["expert_slots"], 4096);
+        assert_eq!(get_vram["vram_free_mib"], 14_000);
+
+        let (code, body) = http_roundtrip(
+            Arc::clone(&server),
+            "POST",
+            "/v1/vram",
+            Some(BEARER),
+            br#"{"vram_reserve_mib":2048}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        let post_vram: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(post_vram["expert_slots"], 7168);
+
+        let chat_req = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 16
+        }))
+        .unwrap();
+        let (code, body) = http_roundtrip(
+            Arc::clone(&server),
+            "POST",
+            "/v1/chat/completions",
+            Some(BEARER),
+            chat_req,
+        )
+        .await;
+        assert_eq!(code, StatusCode::NOT_IMPLEMENTED);
+        let err_json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            err_json["error"]["message"],
+            crate::portable_worker::MISSING_TOKENIZER_ERROR
+        );
     }
 }

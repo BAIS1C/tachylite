@@ -18,6 +18,12 @@ pub struct LaunchConfig {
     pub port: u16,
     pub bearer: String,
     pub model: PathBuf,
+    #[cfg(feature = "portable")]
+    #[allow(dead_code)]
+    pub strata_bin: Option<PathBuf>,
+    #[cfg(feature = "portable")]
+    #[allow(dead_code)]
+    pub mmproj: Option<PathBuf>,
     pub context: i32,
     pub batch: NonZeroU32,
     pub prefill: NonZeroU32,
@@ -42,15 +48,47 @@ impl LaunchConfig {
                 return Err("duplicate launch flag");
             }
         }
+        #[cfg(not(feature = "portable"))]
         if values.remove("--mmproj").is_some() {
             return Err("external projectors are unavailable in native Tachylite text chat");
         }
+        #[cfg(feature = "portable")]
+        let mmproj = match values.remove("--mmproj") {
+            None => None,
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() || !path.is_file() {
+                    return Err("a readable absolute --mmproj path is required");
+                }
+                Some(path)
+            }
+        };
+        #[cfg(feature = "portable")]
+        let strata_bin = match values.remove("--strata-bin") {
+            None => None,
+            Some(raw) => {
+                let path = PathBuf::from(raw);
+                if !path.is_absolute() || !path.is_file() {
+                    return Err("a readable absolute --strata-bin path is required");
+                }
+                Some(path)
+            }
+        };
         let model = PathBuf::from(values.remove("--model").ok_or("missing model path")?);
-        if !model.is_absolute()
-            || model.extension() != Some(OsStr::new("basalt"))
-            || !model.is_file()
-        {
-            return Err("a readable absolute .basalt model path is required");
+        let valid_ext = if cfg!(feature = "portable") {
+            matches!(
+                model.extension().and_then(OsStr::to_str),
+                Some("basalt" | "gguf")
+            )
+        } else {
+            model.extension() == Some(OsStr::new("basalt"))
+        };
+        if !model.is_absolute() || !valid_ext || !model.is_file() {
+            return Err(if cfg!(feature = "portable") {
+                "a readable absolute .basalt or .gguf model path is required"
+            } else {
+                "a readable absolute .basalt model path is required"
+            });
         }
         let mut take = |key: &str| {
             values
@@ -138,6 +176,10 @@ impl LaunchConfig {
             port,
             bearer,
             model,
+            #[cfg(feature = "portable")]
+            strata_bin,
+            #[cfg(feature = "portable")]
+            mmproj,
             context,
             batch,
             prefill,
@@ -264,5 +306,50 @@ mod tests {
         non_loopback[host_pos + 1] = OsString::from("0.0.0.0");
         assert!(LaunchConfig::parse(non_loopback).is_err());
         let _ = fs::remove_file(&model);
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn portable_accepts_gguf_strata_bin_and_mmproj() {
+        let model = temp_basalt("portable_model.gguf");
+        let strata_bin = temp_basalt("strata_placeholder.exe");
+        let mmproj = temp_basalt("mmproj.gguf");
+
+        let mut args = base_args(&model);
+        args.extend([
+            OsString::from("--strata-bin"),
+            strata_bin.as_os_str().to_os_string(),
+            OsString::from("--mmproj"),
+            mmproj.as_os_str().to_os_string(),
+        ]);
+
+        let cfg = LaunchConfig::parse(args).expect("portable GGUF + strata-bin + mmproj");
+        assert_eq!(cfg.model, model);
+        assert_eq!(cfg.strata_bin.as_ref(), Some(&strata_bin));
+        assert_eq!(cfg.mmproj.as_ref(), Some(&mmproj));
+
+        // Basalt models without strata-bin/mmproj also remain valid under portable.
+        let basalt = temp_basalt("portable_basalt.basalt");
+        let cfg_basalt = LaunchConfig::parse(base_args(&basalt)).expect("basalt under portable");
+        assert_eq!(cfg_basalt.strata_bin, None);
+        assert_eq!(cfg_basalt.mmproj, None);
+
+        // Relative paths and unsupported model extensions are still refused.
+        let mut bad_strata = base_args(&model);
+        bad_strata.extend([OsString::from("--strata-bin"), OsString::from("relative.exe")]);
+        assert!(LaunchConfig::parse(bad_strata).is_err());
+
+        let mut bad_mmproj = base_args(&model);
+        bad_mmproj.extend([OsString::from("--mmproj"), OsString::from("relative.gguf")]);
+        assert!(LaunchConfig::parse(bad_mmproj).is_err());
+
+        let bad_ext = temp_basalt("not_a_model.bin");
+        assert!(LaunchConfig::parse(base_args(&bad_ext)).is_err());
+
+        let _ = fs::remove_file(&model);
+        let _ = fs::remove_file(&strata_bin);
+        let _ = fs::remove_file(&mmproj);
+        let _ = fs::remove_file(&basalt);
+        let _ = fs::remove_file(&bad_ext);
     }
 }

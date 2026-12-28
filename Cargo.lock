@@ -1526,6 +1526,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tachylite-blackwell",
+ "tachylite-portable",
  "tokenizers",
  "tokio",
 ]

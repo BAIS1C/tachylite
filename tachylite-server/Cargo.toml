@@ -8,15 +8,15 @@ publish.workspace = true
 [features]
 native-qwen4 = ["tachylite-blackwell/qwen4-native", "dep:tokenizers"]
 native-v2 = ["tachylite-blackwell/native-v2"]
+portable = ["dep:tachylite-portable", "dep:tokenizers"]
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
-tachylite-blackwell = { path = "../tachylite-blackwell" }
-
-[target.'cfg(windows)'.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 subtle = "2"
+tachylite-blackwell = { path = "../tachylite-blackwell" }
+tachylite-portable = { path = "../tachylite-portable", optional = true }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }

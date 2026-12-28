@@ -113,6 +113,161 @@ pub fn evaluate_blackwell_admission(device: &DeviceCapabilities) -> AdmissionOut
     }
 }
 
+/// Hardware vendor reported for portable Strata routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Apple,
+    CpuOnly,
+    Other,
+}
+
+/// Target backend flavor within the portable `strata --serve` lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortableTarget {
+    /// NVIDIA Ampere (`sm_80` / `sm_86` / `sm_87`).
+    CudaAmpere,
+    /// NVIDIA Ada Lovelace (`sm_89`).
+    CudaAda,
+    /// NVIDIA Blackwell (`sm_100` / `sm_103` / `sm_120` / `sm_121`).
+    CudaBlackwell,
+    /// AMD RDNA via ROCm/HIP.
+    AmdRocmRdna,
+    /// Intel Arc via SYCL.
+    IntelArcSycl,
+    /// Apple Silicon via Metal.
+    AppleMetal,
+    /// Portable CPU fallback (AVX2 / NEON).
+    CpuPortable,
+}
+
+impl PortableTarget {
+    /// Maps a CUDA compute capability `(major, minor)` to a portable Strata CUDA target.
+    /// Pre-Ampere (`major < 8`) and unqualified architectures (`sm_88`, `sm_90`) return `None`.
+    pub const fn from_cuda_compute(major: u8, minor: u8) -> Option<Self> {
+        match (major, minor) {
+            (8, 0..=7) => Some(Self::CudaAmpere),
+            (8, 9) => Some(Self::CudaAda),
+            (10.., _) => Some(Self::CudaBlackwell),
+            _ => None,
+        }
+    }
+}
+
+/// Device and model capabilities evaluated for Tachylite native vs. portable Strata routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortableCapabilities {
+    pub is_local: bool,
+    pub vendor: PortableVendor,
+    pub cuda_compute_capability: Option<(u8, u8)>,
+    pub rocm_rdna_ready: bool,
+    pub sycl_arc_ready: bool,
+    pub metal_ready: bool,
+    pub cpu_avx2_or_neon: bool,
+    pub model_is_gguf: bool,
+}
+
+/// Top-level Tachylite execution route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TachyliteRoute {
+    BlackwellNative(BlackwellTarget),
+    PortableStrata(PortableTarget),
+    FallbackToLlamaCpp(FallbackReason),
+}
+
+/// Routes a model + device pair between native Blackwell (`.basalt`), portable Strata (`.gguf`),
+/// and `llama.cpp` fallback.
+///
+/// Rules:
+/// 1. Non-local devices always fall back with `FallbackReason::NonLocalDevice`.
+/// 2. `.basalt` models (`!caps.model_is_gguf`) require Blackwell native admission against
+///    `qualified_blackwell_targets` and `blackwell_cuda_runtime`; otherwise they fall back to
+///    `llama.cpp` with the exact native `FallbackReason`.
+/// 3. `.gguf` models (`caps.model_is_gguf`) route to `PortableStrata(...)` on NVIDIA `sm_80+`
+///    (Ampere `8.0..=8.7`, Ada `8.9`, Blackwell `>=10.0`), AMD RDNA, Intel Arc, Apple Metal, or
+///    AVX2/NEON CPU. Pre-Ampere NVIDIA (`sm < 8.0`) or unready GPU vendors use `CpuPortable`
+///    when `cpu_avx2_or_neon` is true, or fall back to `llama.cpp` otherwise.
+pub fn evaluate_tachylite_route(
+    caps: &PortableCapabilities,
+    blackwell_cuda_runtime: CudaRuntimeCheck,
+    qualified_blackwell_targets: &[BlackwellTarget],
+) -> TachyliteRoute {
+    if !caps.is_local {
+        return TachyliteRoute::FallbackToLlamaCpp(FallbackReason::NonLocalDevice);
+    }
+
+    if !caps.model_is_gguf {
+        let (compute_major, compute_minor) = caps
+            .cuda_compute_capability
+            .map_or((0, 0), |(maj, min)| (u32::from(maj), u32::from(min)));
+        let device = DeviceCapabilities {
+            vendor: match caps.vendor {
+                PortableVendor::Nvidia => DeviceVendor::Nvidia,
+                _ => DeviceVendor::Other,
+            },
+            is_local: caps.is_local,
+            compute_major,
+            compute_minor,
+            cuda_runtime: blackwell_cuda_runtime,
+            dedicated_vram_bytes: 0,
+        };
+        return match evaluate_blackwell_admission_for_targets(&device, qualified_blackwell_targets) {
+            TargetedAdmissionOutcome::Admit { target } => TachyliteRoute::BlackwellNative(target),
+            TargetedAdmissionOutcome::FallbackToLlamaCpp { reason } => {
+                TachyliteRoute::FallbackToLlamaCpp(reason)
+            }
+        };
+    }
+
+    let cpu_fallback = || {
+        if caps.cpu_avx2_or_neon {
+            TachyliteRoute::PortableStrata(PortableTarget::CpuPortable)
+        } else {
+            TachyliteRoute::FallbackToLlamaCpp(FallbackReason::NonNvidiaDevice)
+        }
+    };
+
+    match caps.vendor {
+        PortableVendor::Nvidia => match caps.cuda_compute_capability {
+            Some((major, minor)) => match PortableTarget::from_cuda_compute(major, minor) {
+                Some(target) => TachyliteRoute::PortableStrata(target),
+                None if caps.cpu_avx2_or_neon => {
+                    TachyliteRoute::PortableStrata(PortableTarget::CpuPortable)
+                }
+                None => TachyliteRoute::FallbackToLlamaCpp(FallbackReason::PreBlackwell {
+                    major: u32::from(major),
+                    minor: u32::from(minor),
+                }),
+            },
+            None => cpu_fallback(),
+        },
+        PortableVendor::Amd => {
+            if caps.rocm_rdna_ready {
+                TachyliteRoute::PortableStrata(PortableTarget::AmdRocmRdna)
+            } else {
+                cpu_fallback()
+            }
+        }
+        PortableVendor::Intel => {
+            if caps.sycl_arc_ready {
+                TachyliteRoute::PortableStrata(PortableTarget::IntelArcSycl)
+            } else {
+                cpu_fallback()
+            }
+        }
+        PortableVendor::Apple => {
+            if caps.metal_ready {
+                TachyliteRoute::PortableStrata(PortableTarget::AppleMetal)
+            } else {
+                cpu_fallback()
+            }
+        }
+        PortableVendor::CpuOnly | PortableVendor::Other => cpu_fallback(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,5 +474,195 @@ mod tests {
                 AdmissionOutcome::FallbackToLlamaCpp { reason }
             );
         }
+    }
+
+    fn base_portable() -> PortableCapabilities {
+        PortableCapabilities {
+            is_local: true,
+            vendor: PortableVendor::Nvidia,
+            cuda_compute_capability: Some((12, 0)),
+            rocm_rdna_ready: false,
+            sycl_arc_ready: false,
+            metal_ready: false,
+            cpu_avx2_or_neon: true,
+            model_is_gguf: true,
+        }
+    }
+
+    #[test]
+    fn tachylite_route_handles_blackwell_basalt_and_gguf() {
+        let basalt_caps = PortableCapabilities {
+            model_is_gguf: false,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &basalt_caps,
+                CudaRuntimeCheck::Verified { major: 13 },
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::BlackwellNative(BlackwellTarget::Sm120)
+        );
+        assert_eq!(
+            evaluate_tachylite_route(
+                &basalt_caps,
+                CudaRuntimeCheck::Verified { major: 12 },
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::FallbackToLlamaCpp(FallbackReason::Cuda13NotVerified {
+                check: CudaRuntimeCheck::Verified { major: 12 },
+            })
+        );
+
+        for cc in [(12, 0), (12, 1), (10, 0), (10, 3)] {
+            let gguf_caps = PortableCapabilities {
+                cuda_compute_capability: Some(cc),
+                model_is_gguf: true,
+                ..base_portable()
+            };
+            assert_eq!(
+                evaluate_tachylite_route(
+                    &gguf_caps,
+                    CudaRuntimeCheck::Unchecked,
+                    DEFAULT_QUALIFIED_TARGETS,
+                ),
+                TachyliteRoute::PortableStrata(PortableTarget::CudaBlackwell)
+            );
+        }
+    }
+
+    #[test]
+    fn tachylite_route_admits_ampere_ada_and_pre_ampere_rules() {
+        for cc in [(8, 0), (8, 6), (8, 7)] {
+            let caps = PortableCapabilities {
+                cuda_compute_capability: Some(cc),
+                ..base_portable()
+            };
+            assert_eq!(
+                evaluate_tachylite_route(
+                    &caps,
+                    CudaRuntimeCheck::Unchecked,
+                    DEFAULT_QUALIFIED_TARGETS,
+                ),
+                TachyliteRoute::PortableStrata(PortableTarget::CudaAmpere)
+            );
+        }
+
+        let ada = PortableCapabilities {
+            cuda_compute_capability: Some((8, 9)),
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &ada,
+                CudaRuntimeCheck::Unchecked,
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::PortableStrata(PortableTarget::CudaAda)
+        );
+
+        // Pre-Ampere (sm_75) falls back to CpuPortable when AVX2/NEON is available,
+        // or FallbackToLlamaCpp(PreBlackwell) otherwise.
+        let turing_cpu = PortableCapabilities {
+            cuda_compute_capability: Some((7, 5)),
+            cpu_avx2_or_neon: true,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &turing_cpu,
+                CudaRuntimeCheck::Unchecked,
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::PortableStrata(PortableTarget::CpuPortable)
+        );
+
+        let turing_no_cpu = PortableCapabilities {
+            cuda_compute_capability: Some((7, 5)),
+            cpu_avx2_or_neon: false,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &turing_no_cpu,
+                CudaRuntimeCheck::Unchecked,
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::FallbackToLlamaCpp(FallbackReason::PreBlackwell { major: 7, minor: 5 })
+        );
+    }
+
+    #[test]
+    fn tachylite_route_admits_amd_intel_apple_cpu_and_rejects_non_local() {
+        let amd = PortableCapabilities {
+            vendor: PortableVendor::Amd,
+            cuda_compute_capability: None,
+            rocm_rdna_ready: true,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(&amd, CudaRuntimeCheck::Unavailable, DEFAULT_QUALIFIED_TARGETS),
+            TachyliteRoute::PortableStrata(PortableTarget::AmdRocmRdna)
+        );
+
+        let intel = PortableCapabilities {
+            vendor: PortableVendor::Intel,
+            cuda_compute_capability: None,
+            sycl_arc_ready: true,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(&intel, CudaRuntimeCheck::Unavailable, DEFAULT_QUALIFIED_TARGETS),
+            TachyliteRoute::PortableStrata(PortableTarget::IntelArcSycl)
+        );
+
+        let apple = PortableCapabilities {
+            vendor: PortableVendor::Apple,
+            cuda_compute_capability: None,
+            metal_ready: true,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(&apple, CudaRuntimeCheck::Unavailable, DEFAULT_QUALIFIED_TARGETS),
+            TachyliteRoute::PortableStrata(PortableTarget::AppleMetal)
+        );
+
+        let cpu = PortableCapabilities {
+            vendor: PortableVendor::CpuOnly,
+            cuda_compute_capability: None,
+            cpu_avx2_or_neon: true,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(&cpu, CudaRuntimeCheck::Unavailable, DEFAULT_QUALIFIED_TARGETS),
+            TachyliteRoute::PortableStrata(PortableTarget::CpuPortable)
+        );
+
+        let non_local_gguf = PortableCapabilities {
+            is_local: false,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &non_local_gguf,
+                CudaRuntimeCheck::Verified { major: 13 },
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::FallbackToLlamaCpp(FallbackReason::NonLocalDevice)
+        );
+
+        let non_local_basalt = PortableCapabilities {
+            is_local: false,
+            model_is_gguf: false,
+            ..base_portable()
+        };
+        assert_eq!(
+            evaluate_tachylite_route(
+                &non_local_basalt,
+                CudaRuntimeCheck::Verified { major: 13 },
+                DEFAULT_QUALIFIED_TARGETS,
+            ),
+            TachyliteRoute::FallbackToLlamaCpp(FallbackReason::NonLocalDevice)
+        );
     }
 }

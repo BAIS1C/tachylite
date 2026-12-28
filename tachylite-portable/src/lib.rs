@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! CPU GGUF sessions for Tachylite.
+//! Portable GGUF sessions (`CpuSession` and `strata --serve` process driver) for Tachylite.
+
+pub mod strata;
 
 use std::{fs::File, io::BufReader, path::Path, time::Instant};
 
