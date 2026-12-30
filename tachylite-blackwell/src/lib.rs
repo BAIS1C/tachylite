@@ -13,3 +13,8 @@ pub mod qwen4;
 
 #[cfg(feature = "native-v2")]
 pub mod native_v2;
+
+#[cfg(all(test, not(feature = "native-v2")))]
+#[allow(dead_code, unused_imports)]
+#[path = "native_v2.rs"]
+mod native_v2_fixture;

@@ -1,0 +1,127 @@
+Codex Desktop GPT-6 (gpt-6) PhaseAttn v3 synthetic D=128 KV=128 Q=3
+probe=2 build=patched main_thread=43124
+adapter index=0 pci=10de:2b85 api=1.4 driver=2605432832 storage16=1 name="NVIDIA GeForce RTX 5090"
+adapter index=1 pci=1002:13c0 api=1.4 driver=8388961 storage16=1 name="AMD Radeon(TM) Graphics"
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none
+selected requested=1002:13c0 physical=1 visible=0 name="AMD Radeon(TM) Graphics"
+compute backend=Vulkan0 filter=controls
+op=all
+begin type=f16
+stage=allocate op=CPY output=f16
+graph nodes=1 tensor_bytes=98304
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=32768 zeros=355 sentinel=55
+packed op=cast bytes=32768 f16_equal=1
+stage=free
+stage=allocate op=CPY output=f32
+graph nodes=1 tensor_bytes=98304
+stage=initialize
+stage=upload type=f16 bytes=32768
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=65536 zeros=21654 sentinel=30
+compare op=cast_f32 n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.004 rel_l2_limit=0.0015
+stage=free
+stage=allocate op=SET_ROWS output=f16
+graph nodes=1 tensor_bytes=98816
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=upload type=i32 bytes=512
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=32768 zeros=355 sentinel=55
+packed op=set_rows bytes=32768 f16_equal=1
+stage=free
+stage=allocate op=GET_ROWS output=f32
+graph nodes=1 tensor_bytes=98816
+stage=initialize
+stage=upload type=f16 bytes=32768
+stage=upload type=i32 bytes=512
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=65536 zeros=21654 sentinel=30
+compare op=get_rows n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.006 rel_l2_limit=0.002
+stage=free
+pass type=f16
+begin attention K=f16 V=f16 source=quantized
+stage=allocate op=FLASH_ATTN_EXT output=f32
+graph nodes=1 tensor_bytes=68608
+stage=initialize
+stage=upload type=f32 bytes=1536
+stage=upload type=f16 bytes=32768
+stage=upload type=f16 bytes=32768
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=1536 zeros=7 sentinel=4
+compare op=flash_attn_ext n=384 max_abs=0.001189366 rel_l2=0.0012975479 max_abs_limit=0.01 rel_l2_limit=0.01
+pass attention K=f16 V=f16
+stage=free
+begin type=q4_0
+stage=allocate op=CPY output=q4_0
+graph nodes=1 tensor_bytes=74752
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=9216 zeros=512 sentinel=34
+packed op=cast bytes=9216 code_byte_mismatches=0 scale_differences=0 max_scale_ulp=0
+stage=free
+stage=allocate op=CPY output=f32
+graph nodes=1 tensor_bytes=74752
+stage=initialize
+stage=upload type=q4_0 bytes=9216
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=65536 zeros=40118 sentinel=0
+compare op=cast_f32 n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.004 rel_l2_limit=0.0015
+stage=free
+stage=allocate op=SET_ROWS output=q4_0
+graph nodes=1 tensor_bytes=75264
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=upload type=i32 bytes=512
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=9216 zeros=512 sentinel=34
+packed op=set_rows bytes=9216 code_byte_mismatches=0 scale_differences=0 max_scale_ulp=0
+stage=free
+stage=allocate op=GET_ROWS output=f32
+graph nodes=1 tensor_bytes=75264
+stage=initialize
+stage=upload type=q4_0 bytes=9216
+stage=upload type=i32 bytes=512
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=65536 zeros=40118 sentinel=0
+compare op=get_rows n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.006 rel_l2_limit=0.002
+stage=free
+pass type=q4_0
+begin attention K=q4_0 V=q4_0 source=quantized
+stage=allocate op=FLASH_ATTN_EXT output=f32
+graph nodes=1 tensor_bytes=21504
+stage=initialize
+stage=upload type=f32 bytes=1536
+stage=upload type=q4_0 bytes=9216
+stage=upload type=q4_0 bytes=9216
+stage=submit thread=43124
+stage=fence
+stage=readback
+result bytes=1536 zeros=9 sentinel=5
+compare op=flash_attn_ext n=384 max_abs=0.0040577613 rel_l2=0.0059684051 max_abs_limit=0.01 rel_l2_limit=0.01
+pass attention K=q4_0 V=q4_0
+stage=free
+PASS backend=Vulkan filter=controls op=all build=patched
+exit amd-control 0

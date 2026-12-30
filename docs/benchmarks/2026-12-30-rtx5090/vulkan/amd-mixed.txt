@@ -1,0 +1,41 @@
+Codex Desktop GPT-6 (gpt-6) PhaseAttn v3 synthetic D=128 KV=128 Q=3
+probe=2 build=patched main_thread=77984
+env GGML_VK_DISABLE_COOPMAT2 SET
+env GGML_VK_DISABLE_COOPMAT SET
+adapter index=0 pci=10de:2b85 api=1.4 driver=2605432832 storage16=1 name="NVIDIA GeForce RTX 5090"
+adapter index=1 pci=1002:13c0 api=1.4 driver=8388961 storage16=1 name="AMD Radeon(TM) Graphics"
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none
+selected requested=1002:13c0 physical=1 visible=0 name="AMD Radeon(TM) Graphics"
+compute backend=Vulkan0 filter=phase
+op=attn
+begin attention K=phase_q3 V=phase_e8 source=quantized
+stage=allocate op=FLASH_ATTN_EXT output=f32
+graph nodes=1 tensor_bytes=12032
+stage=initialize
+stage=upload type=f32 bytes=1536
+stage=upload type=phase_q3 bytes=6656
+stage=upload type=phase_e8 bytes=2304
+stage=submit thread=77984
+stage=fence
+stage=readback
+result bytes=1536 zeros=3 sentinel=4
+compare op=flash_attn_ext n=384 max_abs=0.00079473108 rel_l2=0.0014563469 max_abs_limit=0.01 rel_l2_limit=0.01
+pass attention K=phase_q3 V=phase_e8
+stage=free
+begin attention K=phase_q2 V=phase_e8 source=quantized
+stage=allocate op=FLASH_ATTN_EXT output=f32
+graph nodes=1 tensor_bytes=9984
+stage=initialize
+stage=upload type=f32 bytes=1536
+stage=upload type=phase_q2 bytes=4608
+stage=upload type=phase_e8 bytes=2304
+stage=submit thread=77984
+stage=fence
+stage=readback
+result bytes=1536 zeros=7 sentinel=4
+compare op=flash_attn_ext n=384 max_abs=0.00054953992 rel_l2=0.00095982172 max_abs_limit=0.01 rel_l2_limit=0.01
+pass attention K=phase_q2 V=phase_e8
+stage=free
+PASS backend=Vulkan filter=phase op=attn build=patched
+exit amd-mixed 0

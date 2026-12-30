@@ -46,7 +46,7 @@ fn unescape_attr(text: &str) -> String {
 }
 
 /// JSON spaced the way the template's `tojson` writes it (`", "` and `": "`).
-fn spaced_json(value: &Value) -> String {
+pub(crate) fn spaced_json(value: &Value) -> String {
     match value {
         Value::Array(items) => {
             format!("[{}]", items.iter().map(spaced_json).collect::<Vec<_>>().join(", "))
@@ -151,7 +151,7 @@ fn recipients(first_tool: Option<&str>) -> String {
     text
 }
 
-fn render_call(call: &Value) -> Result<(String, String), &'static str> {
+pub(crate) fn call_arguments(call: &Value) -> Result<(&str, Value), &'static str> {
     let function = function_of(call);
     let name = function.get("name").and_then(Value::as_str).ok_or("a tool call has no name")?;
     let arguments = match function.get("arguments") {
@@ -162,6 +162,11 @@ fn render_call(call: &Value) -> Result<(String, String), &'static str> {
         Some(value) => value.clone(),
         None => Value::Object(Default::default()),
     };
+    Ok((name, arguments))
+}
+
+fn render_call(call: &Value) -> Result<(String, String), &'static str> {
+    let (name, arguments) = call_arguments(call)?;
     let arguments = arguments.as_object().ok_or("tool call arguments are not an object")?;
     let mut body = format!("<atem:function_calls>\n<atem:invoke name=\"{}\">\n", esc_attr(name));
     for (key, value) in arguments {
@@ -191,6 +196,16 @@ pub fn render_prompt(
     strength: u32,
     current_date: &str,
 ) -> Result<String, &'static str> {
+    render_with_examples(messages, tools, strength, Some(current_date), false)
+}
+
+pub(crate) fn render_with_examples(
+    messages: &[MuseMessage<'_>],
+    tools: &[Value],
+    strength: u32,
+    current_date: Option<&str>,
+    flat_examples: bool,
+) -> Result<String, &'static str> {
     let (instructions, rest) = match messages.first() {
         Some(first) if is_system(first.role) => (esc(first.content), &messages[1..]),
         _ => (String::new(), messages),
@@ -204,8 +219,10 @@ pub fn render_prompt(
     let mut parts = vec![
         "You are an open source large language model trained by Meta Superintelligence Labs".into(),
         "Knowledge cutoff: 2026-02-28.".into(),
-        format!("Current date: {current_date}."),
     ];
+    if let Some(date) = current_date {
+        parts.push(format!("Current date: {date}."));
+    }
     let names_strength = instructions.to_lowercase().contains("reasoning strength:");
     if !instructions.is_empty() {
         parts.push(instructions);
@@ -215,7 +232,20 @@ pub fn render_prompt(
         for tool in tools {
             text.push_str(&function_line(function_of(tool))?);
         }
-        text.push_str(TOOLS_TAIL);
+        if flat_examples {
+            // Strata v0.2.42 adapts only its two fixed examples for flat tools.
+            // Never substitute inside a client's description, schema or history.
+            let examples = TOOLS_TAIL
+                .replace(
+                    "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)",
+                    "(These tools have no namespace. Use each function name exactly as declared.)",
+                )
+                .replace("example_tool_name_1.", "")
+                .replace("example_tool_name_2.", "");
+            text.push_str(&examples);
+        } else {
+            text.push_str(TOOLS_TAIL);
+        }
         parts.push(text);
     }
     if !names_strength {

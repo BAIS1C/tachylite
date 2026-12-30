@@ -1,0 +1,66 @@
+// Codex Desktop GPT-6 (gpt-6). All substitutions come from pinned git objects.
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include "glimmer_protocol.hpp"
+#if $candidate
+#include "strata/program/telemetry_format.hpp"
+#endif
+
+using namespace strata::glimmer;
+
+$kv_enum
+$parse_muse_kv
+
+bool accepts_main(const std::string& kv, bool fp8_build) {
+    struct { std::string kv; } o{kv};
+    return !(fp8_build ? ($with_fp8) : ($without_fp8));
+}
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    for (auto value : {"fp16", "bf16", "int8", "q4_0", "k8v4"}) {
+        assert(accepts_main(value, true) && accepts_main(value, false));
+    }
+    assert(!accepts_main("fp8", false) && accepts_main("fp8", true));
+    for (auto value : {"auto", "q8_0", "q4_1", "nvfp4", "k8v5", ""}) {
+        assert(!accepts_main(value, true));
+    }
+
+    KvMode mode;
+    for (auto value : {"auto", "fp16", "q8_0"}) {
+        assert(parse_kv_mode(value, mode, false) && parse_kv_mode(value, mode, true));
+    }
+    for (auto value : {"q5_0", "q4_0", "q4_1", "nvfp4"}) {
+        assert(parse_kv_mode(value, mode, false) && !parse_kv_mode(value, mode, true));
+    }
+    for (auto value : {"int8", "bf16", "fp8", "k8v4", "k8v5", ""}) {
+        assert(!parse_kv_mode(value, mode, false));
+    }
+    for (auto flag : {"--model", "--ctx", "--draft", "--draft-k", "--suffix", "--kv", "--kv-swa"}) {
+        assert(cli_option_arity(flag) == 1);
+    }
+
+    GenCommand req;
+    std::string error;
+    assert(parse_gen_command(argv[1], req, error));
+    assert(req.max_new == 2 && req.ids.size() == 3 && req.ids.back() == 30 && req.smp.top_k == 40);
+    assert(!parse_gen_command("GEN 0 1,2", req, error));
+
+    std::printf($muse_ready, 4096);
+    emit_done8(1, 3, 1.5, 2.5, "stop", 0, 0, 0);
+    std::printf($main_ready, 4096LL);
+#if $candidate
+    strata::program::telemetry::RequestTelemetry stats;
+    stats.cache_hits = 1;
+    stats.cache_lookups = 2;
+    stats.cpu_experts = 0;
+    const auto telemetry = strata::program::telemetry::format_done_telemetry(stats);
+#endif
+    std::printf($main_done, 1LL, 3LL, 1.5, 2.5, "stop", 0LL, 0LL, 0LL,
+                1LL, 2LL, 0LL, 0LL, 0.0, 3LL, 0LL, "", 1LL, 0LL
+#if $candidate
+                , telemetry.c_str()
+#endif
+    );
+}

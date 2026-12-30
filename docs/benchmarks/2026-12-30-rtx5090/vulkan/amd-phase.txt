@@ -1,0 +1,27 @@
+Codex Desktop GPT-6 (gpt-6) PhaseAttn v3 synthetic D=128 KV=128 Q=3
+probe=2 build=patched main_thread=46548
+adapter index=0 pci=10de:2b85 api=1.4 driver=2605432832 storage16=1 name="NVIDIA GeForce RTX 5090"
+adapter index=1 pci=1002:13c0 api=1.4 driver=8388961 storage16=1 name="AMD Radeon(TM) Graphics"
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 0 | fp16: 1 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none
+selected requested=1002:13c0 physical=1 visible=0 name="AMD Radeon(TM) Graphics"
+compute backend=Vulkan0 filter=phase
+op=all
+begin type=phase_q3
+stage=allocate op=CPY output=phase_q3
+graph nodes=1 tensor_bytes=72192
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=submit thread=46548
+stage=fence
+stage=readback
+result bytes=6656 zeros=10 sentinel=56
+packed op=cast bytes=6656 code_byte_mismatches=0 scale_differences=0 max_scale_ulp=0
+stage=free
+stage=allocate op=CPY output=f32
+graph nodes=1 tensor_bytes=72192
+stage=initialize
+stage=upload type=phase_q3 bytes=6656
+stage=submit thread=46548
+FAULT code=0xc0000005 module=amdvlk64.dll rva=0x7076b4 thread=46548
+exit amd-phase -1073741819

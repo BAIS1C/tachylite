@@ -23,9 +23,15 @@ use std::io;
 ))]
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+mod control;
+use control::{Backend, Operation, Outcome};
+pub(crate) use control::{Control, Dispatch};
 use subtle::ConstantTimeEq;
 use tachylite_blackwell::v2::{SamplingConfigV2, TelemetryV2};
+#[cfg(feature = "portable")]
+use tachylite_portable::strata::StrataDialect;
 #[cfg(any(
     test,
     feature = "portable",
@@ -35,18 +41,23 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 const ALIAS: &str = "tachylite";
+pub(crate) const CHAT_CONTROLS: [&str; 6] = [
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "</s>",
+    "<eos>",
+    "<|eot_id|>",
+];
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_VRAM_RESERVE_MIB: i64 = 262_144;
 
 #[derive(Clone)]
 pub(crate) struct Server {
     bearer: String,
-    context: usize,
     gpu_uuid: String,
-    backend_name: &'static str,
-    supports_v2_features: bool,
-    loaded: Arc<AtomicBool>,
-    requests: mpsc::Sender<Work>,
+    control: Arc<Control>,
+    requests: mpsc::Sender<Dispatch>,
 }
 
 impl Server {
@@ -56,6 +67,25 @@ impl Server {
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
             .is_some_and(|key| bool::from(key.ct_eq(self.bearer.as_bytes())))
     }
+}
+
+#[cfg(any(
+    feature = "portable",
+    all(windows, any(feature = "native-v2", feature = "native-qwen4"))
+))]
+fn session(backend: Backend, launch: &LaunchConfig) -> Arc<Control> {
+    let portable = backend == Backend::Portable;
+    Control::new(
+        backend,
+        launch.context as usize,
+        json!({
+            "batch":launch.batch.get(), "prefill":launch.prefill.get(), "ple_direct":launch.direct_ple,
+            "batch_ple_effect":if portable {"legacy_unevaluated"} else {"requested"},
+            "requested_kv":launch.requested_kv(),"requested_draft":launch.draft_mode.cli_name(),
+            "requested_reserve_mib":launch.vram_reserve_mib.map(|v| v.get()),
+            "reserve_enforcement":null, "effective_kv":null
+        }),
+    )
 }
 
 pub(crate) fn build_router(server: Arc<Server>) -> Router {
@@ -71,6 +101,65 @@ pub(crate) fn build_router(server: Arc<Server>) -> Router {
         .with_state(server)
 }
 
+#[cfg(feature = "portable")]
+fn portable_gpu_pin(
+    dialect: StrataDialect,
+    requested: Result<String, std::env::VarError>,
+    visible: Result<String, std::env::VarError>,
+) -> io::Result<String> {
+    use std::env::VarError;
+
+    match dialect {
+        StrataDialect::Legacy => return Ok(requested.unwrap_or_else(|_| "portable".into())),
+        StrataDialect::V0242Main | StrataDialect::V0242Muse => {}
+    }
+    let visible = match visible {
+        Ok(value) => Some(value),
+        Err(VarError::NotPresent) => None,
+        Err(VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CUDA_VISIBLE_DEVICES must be Unicode for stock Strata",
+            ));
+        }
+    };
+    let pin = match requested {
+        Ok(pin) => pin,
+        Err(VarError::NotPresent) => return Ok("portable".into()),
+        Err(VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "EVERYWEAR_GPU_UUID_PIN must be Unicode for stock Strata",
+            ));
+        }
+    };
+    let uuid = pin.strip_prefix("GPU-");
+    if !uuid.is_some_and(|uuid| {
+        uuid.len() == 36
+            && uuid.bytes().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "EVERYWEAR_GPU_UUID_PIN must contain one full NVIDIA GPU UUID for stock Strata",
+        ));
+    }
+    if !visible
+        .is_some_and(|devices| devices.starts_with("GPU-") && devices.eq_ignore_ascii_case(&pin))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CUDA_VISIBLE_DEVICES must match the single requested GPU UUID for stock Strata",
+        ));
+    }
+    Ok(pin)
+}
+
 #[cfg(any(
     feature = "portable",
     all(windows, any(feature = "native-v2", feature = "native-qwen4"))
@@ -79,26 +168,29 @@ pub(crate) async fn run() -> io::Result<()> {
     let launch = LaunchConfig::parse(std::env::args_os().skip(1)).map_err(io::Error::other)?;
     #[cfg(feature = "portable")]
     if launch.strata_bin.is_some() {
-        let gpu_uuid =
-            std::env::var("EVERYWEAR_GPU_UUID_PIN").unwrap_or_else(|_| "portable".into());
+        let gpu_uuid = portable_gpu_pin(
+            launch.strata_dialect,
+            std::env::var("EVERYWEAR_GPU_UUID_PIN"),
+            std::env::var("CUDA_VISIBLE_DEVICES"),
+        )?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, launch.port)).await?;
-        let (requests, queue) = mpsc::channel::<Work>(1);
-        let loaded = Arc::new(AtomicBool::new(false));
+        let (requests, queue) = mpsc::channel::<Dispatch>(1);
+        let control = session(Backend::Portable, &launch);
         let server = Arc::new(Server {
             bearer: launch.bearer.clone(),
-            context: launch.context as usize,
             gpu_uuid,
-            backend_name: "portable-strata",
-            supports_v2_features: true,
-            loaded: Arc::clone(&loaded),
+            control: control.clone(),
             requests,
         });
-        let mut worker = crate::portable_worker::spawn_worker(launch, loaded, queue);
-        let routes = build_router(server);
-        return tokio::select! {
-            result = axum::serve(listener, routes) => result,
-            result = &mut worker => result.map_err(io::Error::other)?,
-        };
+        let worker = crate::portable_worker::spawn_worker(launch, control.clone(), queue);
+        // Keep authenticated diagnostics available after an uncertain child is retired.
+        tokio::spawn(async move {
+            if !matches!(worker.await, Ok(Ok(()))) {
+                control.retire();
+                eprintln!("tachylite-server: portable worker unavailable");
+            }
+        });
+        return axum::serve(listener, build_router(server)).await;
     }
 
     #[cfg(all(windows, any(feature = "native-v2", feature = "native-qwen4")))]
@@ -106,25 +198,21 @@ pub(crate) async fn run() -> io::Result<()> {
         let gpu_uuid = std::env::var("EVERYWEAR_GPU_UUID_PIN")
             .map_err(|_| io::Error::other("missing managed GPU UUID pin"))?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, launch.port)).await?;
-        let (requests, queue) = mpsc::channel::<Work>(1);
-        let loaded = Arc::new(AtomicBool::new(false));
-        let supports_v2 = cfg!(feature = "native-v2");
-        let backend_name = if supports_v2 {
-            "native-v2"
+        let (requests, queue) = mpsc::channel::<Dispatch>(1);
+        let backend = if cfg!(feature = "native-v2") {
+            Backend::NativeV2
         } else {
-            "native-qwen4"
+            Backend::Qwen4
         };
+        let control = session(backend, &launch);
         let server = Arc::new(Server {
             bearer: launch.bearer.clone(),
-            context: launch.context as usize,
             gpu_uuid: gpu_uuid.clone(),
-            backend_name,
-            supports_v2_features: supports_v2,
-            loaded: Arc::clone(&loaded),
+            control: control.clone(),
             requests,
         });
 
-        let mut worker = spawn_worker(launch, gpu_uuid, loaded, queue);
+        let mut worker = spawn_worker(launch, gpu_uuid, control, queue);
         let routes = build_router(server);
         tokio::select! {
             result = axum::serve(listener, routes) => result,
@@ -145,8 +233,8 @@ pub(crate) async fn run() -> io::Result<()> {
 fn spawn_worker(
     launch: LaunchConfig,
     gpu_uuid: String,
-    loaded: Arc<AtomicBool>,
-    mut queue: mpsc::Receiver<Work>,
+    control: Arc<Control>,
+    mut queue: mpsc::Receiver<Dispatch>,
 ) -> tokio::task::JoinHandle<io::Result<()>> {
     use tachylite_blackwell::native_v2::{self, ManagedOptionsV2};
 
@@ -164,8 +252,24 @@ fn spawn_worker(
             gpu_mode: launch.gpu_mode,
         };
         native_v2::with_session(&launch.model, &uuids, launch.context, &opts, |session| {
-            loaded.store(true, Ordering::Release);
-            while let Some(work) = queue.blocking_recv() {
+            let limit = usize::try_from(session.info().context_size)
+                .unwrap_or(0)
+                .min(launch.context as usize);
+            let tokenizer_ok = session
+                .encode_text("a", false)
+                .is_ok_and(|ids| !ids.is_empty());
+            control.ready(
+                limit,
+                tokenizer_ok,
+                Some(json!({
+                    "source":"native_callback","abi":2,"tokenizer_probe":tokenizer_ok,
+                    "family":session.info().arch,"draft_active":session.info().drafter_active,
+                })),
+            );
+            while let Some(dispatch) = queue.blocking_recv() {
+                let Some((work, _running)) = dispatch.start() else {
+                    continue;
+                };
                 match work {
                     Work::Status { reply } => {
                         let res = session
@@ -177,6 +281,9 @@ fn spawn_worker(
                         vram_reserve_mib,
                         reply,
                     } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
                         let res = session
                             .set_vram_reserve(vram_reserve_mib)
                             .map_err(|e| format!("vram reserve failed: {e}"));
@@ -187,23 +294,60 @@ fn spawn_worker(
                         let _ = reply.send(Err("vram query requires portable backend".into()));
                     }
                     Work::KvTrim { positions, reply } => {
-                        let res = session
-                            .kv_trim(positions)
-                            .and_then(|()| session.telemetry())
-                            .map(|t| t.experts_by_card.first().map_or(0, |c| c.slots))
-                            .map_err(|e| format!("kv trim failed: {e}"));
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        let res = match session.kv_trim(positions) {
+                            Err(_) => {
+                                control.retire();
+                                Err("kv trim outcome uncertain".into())
+                            }
+                            Ok(()) => {
+                                _running.trim_applied();
+                                session
+                                    .telemetry()
+                                    .ok()
+                                    .and_then(|t| t.experts_by_card.first().map(|c| c.slots))
+                                    .filter(|slots| *slots >= 0)
+                                    .ok_or_else(|| TRIM_UNOBSERVED.into())
+                            }
+                        };
                         let _ = reply.send(res);
                     }
                     Work::Chat(chat_work) => {
-                        run_v2_chat(chat_work, session, launch.context as usize);
+                        run_v2_chat(chat_work, session, limit, &control);
                     }
                 }
             }
-            loaded.store(false, Ordering::Release);
+            control.retire();
             Ok(())
         })
         .map_err(io::Error::other)
     })
+}
+
+// Give an active reader time to drain a burst without trapping a native
+// callback behind a permanently full response channel.
+#[cfg(any(test, feature = "native-v2", feature = "native-qwen4"))]
+fn native_event(
+    events: &mpsc::Sender<ChatEvent>,
+    mut event: ChatEvent,
+    control: &Control,
+) -> Result<(), ()> {
+    let start = std::time::Instant::now();
+    loop {
+        match events.try_send(event) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(()),
+            Err(mpsc::error::TrySendError::Full(held)) => {
+                if control.cancelled() || start.elapsed() >= Duration::from_millis(50) {
+                    return Err(());
+                }
+                event = held;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 }
 
 #[cfg(feature = "native-v2")]
@@ -211,6 +355,7 @@ fn run_v2_chat(
     work: ChatWork,
     session: &mut tachylite_blackwell::native_v2::SessionV2,
     context: usize,
+    control: &Control,
 ) {
     use tachylite_blackwell::native_v2::ChatMessageV2;
 
@@ -306,7 +451,7 @@ fn run_v2_chat(
         work.sampling,
         true,
         |token, piece| {
-            if work.events.is_closed() {
+            if work.events.is_closed() || control.cancelled() {
                 return false;
             }
             let Some(tok) = token else {
@@ -329,7 +474,7 @@ fn run_v2_chat(
                         ChatEvent::ToolCall(tc)
                     }
                 };
-                if work.events.blocking_send(ev).is_err() {
+                if native_event(&work.events, ev, control).is_err() {
                     return false;
                 }
             }
@@ -341,8 +486,9 @@ fn run_v2_chat(
         Ok(outcome) => outcome,
         Err(tachylite_blackwell::native_v2::Error::Cancelled) => return,
         Err(error) => {
+            control.retire();
             eprintln!("tachylite-server: {error}");
-            let _ = work.events.blocking_send(ChatEvent::Failed);
+            let _ = native_event(&work.events, ChatEvent::Failed, control);
             return;
         }
     };
@@ -361,7 +507,7 @@ fn run_v2_chat(
                 ChatEvent::ToolCall(tc)
             }
         };
-        if work.events.blocking_send(ev).is_err() {
+        if native_event(&work.events, ev, control).is_err() {
             return;
         }
     }
@@ -378,43 +524,43 @@ fn run_v2_chat(
         "length"
     };
     let completion = outcome.tokens.len();
-    let _ = work.events.blocking_send(ChatEvent::Complete {
-        finish,
-        usage: json!({
-            "prompt_tokens": ids.len(),
-            "completion_tokens": completion,
-            "total_tokens": ids.len() + completion
-        }),
-        timings: json!({
-            "cache_n": outcome.cached_prompt_tokens,
-            "prompt_n": ids.len().saturating_sub(1 + outcome.cached_prompt_tokens),
-            "prompt_ms": outcome.prefill.as_secs_f64() * 1000.0,
-            "predicted_n": completion,
-            "predicted_ms": outcome.decode.as_secs_f64() * 1000.0,
-            "draft_offered": outcome.draft_offered,
-            "draft_accepted": outcome.draft_accepted
-        }),
-    });
+    let _ = native_event(
+        &work.events,
+        ChatEvent::Complete {
+            finish,
+            usage: json!({
+                "prompt_tokens": ids.len(),
+                "completion_tokens": completion,
+                "total_tokens": ids.len() + completion
+            }),
+            timings: json!({
+                "cache_n": outcome.cached_prompt_tokens,
+                "prompt_n": ids.len().saturating_sub(1 + outcome.cached_prompt_tokens),
+                "prompt_ms": outcome.prefill.as_secs_f64() * 1000.0,
+                "predicted_n": completion,
+                "predicted_ms": outcome.decode.as_secs_f64() * 1000.0,
+                "draft_offered": outcome.draft_offered,
+                "draft_accepted": outcome.draft_accepted
+            }),
+        },
+        control,
+    );
 }
 
 #[cfg(all(feature = "native-qwen4", not(feature = "native-v2")))]
 fn spawn_worker(
     launch: LaunchConfig,
     gpu_uuid: String,
-    loaded: Arc<AtomicBool>,
-    mut queue: mpsc::Receiver<Work>,
+    control: Arc<Control>,
+    mut queue: mpsc::Receiver<Dispatch>,
 ) -> tokio::task::JoinHandle<io::Result<()>> {
     use crate::chat_format::{ChatFormat, Message, Role};
     use tachylite_blackwell::qwen4;
 
     tokio::task::spawn_blocking(move || -> io::Result<()> {
-        if !matches!(
-            launch.kv,
-            tachylite_blackwell::v2::KvPrecisionV2::Fp16
-        ) || !matches!(
-            launch.draft_mode,
-            tachylite_blackwell::v2::DraftModeV2::Off
-        ) {
+        if !matches!(launch.kv, tachylite_blackwell::v2::KvPrecisionV2::Fp16)
+            || !matches!(launch.draft_mode, tachylite_blackwell::v2::DraftModeV2::Off)
+        {
             return Err(io::Error::other(
                 "native-qwen4 requires FP16 KV and draft mode off",
             ));
@@ -433,8 +579,9 @@ fn spawn_worker(
             launch.context,
             options,
             |session| {
-                loaded.store(true, Ordering::Release);
-                while let Some(work) = queue.blocking_recv() {
+                control.ready(launch.context as usize, true, None);
+                while let Some(dispatch) = queue.blocking_recv() {
+                    let Some((work, _running)) = dispatch.start() else { continue };
                     match work {
                         Work::Status { reply } => {
                             let _ = reply.send(Ok(TelemetryV2 {
@@ -528,7 +675,7 @@ fn spawn_worker(
                                 },
                                 &[],
                                 |token| {
-                                    if chat_work.events.is_closed() {
+                                    if chat_work.events.is_closed() || control.cancelled() {
                                         return false;
                                     }
                                     let Some(bytes) = token.and_then(|id| format.bytes(id)) else {
@@ -537,9 +684,7 @@ fn spawn_worker(
                                     pending.extend_from_slice(bytes);
                                     let text = take_utf8(&mut pending);
                                     text.is_empty()
-                                        || chat_work
-                                            .events
-                                            .blocking_send(ChatEvent::Text(text))
+                                        || native_event(&chat_work.events, ChatEvent::Text(text), &control)
                                             .is_ok()
                                 },
                             );
@@ -548,16 +693,14 @@ fn spawn_worker(
                                 Err(qwen4::Error::Cancelled) => continue,
                                 Err(error) => {
                                     eprintln!("tachylite-server: {error}");
-                                    let _ = chat_work.events.blocking_send(ChatEvent::Failed);
+                                    let _ = native_event(&chat_work.events, ChatEvent::Failed, &control);
                                     continue;
                                 }
                             };
                             if !pending.is_empty()
-                                && chat_work
-                                    .events
-                                    .blocking_send(ChatEvent::Text(
+                                && native_event(&chat_work.events, ChatEvent::Text(
                                         String::from_utf8_lossy(&pending).into_owned(),
-                                    ))
+                                    ), &control)
                                     .is_err()
                             {
                                 continue;
@@ -573,7 +716,7 @@ fn spawn_worker(
                                 "length"
                             };
                             let completion = outcome.turn.tokens.len();
-                            let _ = chat_work.events.blocking_send(ChatEvent::Complete {
+                            let _ = native_event(&chat_work.events, ChatEvent::Complete {
                                 finish,
                                 usage: json!({
                                     "prompt_tokens": ids.len(),
@@ -587,11 +730,11 @@ fn spawn_worker(
                                     "predicted_n": completion,
                                     "predicted_ms": outcome.turn.decode.as_secs_f64() * 1000.0
                                 }),
-                            });
+                            }, &control);
                         }
                     }
                 }
-                loaded.store(false, Ordering::Release);
+                control.retire();
                 Ok(())
             },
         )
@@ -603,7 +746,7 @@ async fn health(State(server): State<Arc<Server>>, headers: HeaderMap) -> Respon
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
+    if !server.control.readiness().1 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     Json(json!({"status": "ok", "service": ALIAS, "loaded": true})).into_response()
@@ -613,18 +756,23 @@ async fn capabilities(State(server): State<Arc<Server>>, headers: HeaderMap) -> 
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if wants_evidence(&headers) {
+        return Json(server.control.evidence()).into_response();
+    }
+    let backend = server.control.backend;
+    let (_, chat, limit) = server.control.readiness();
     Json(json!({
         "service": ALIAS,
-        "backend": server.backend_name,
+        "backend": backend.name(),
         "backendVersion": env!("CARGO_PKG_VERSION"),
-        "target": if server.backend_name == "portable-strata" { "portable" } else { "nvidia-blackwell" },
-        "chat": true,
-        "stream": true,
+        "target": if backend == Backend::Portable { "portable" } else { "nvidia-blackwell" },
+        "chat": chat,
+        "stream": chat,
         "images": false,
-        "reasoning": server.supports_v2_features,
-        "tools": server.supports_v2_features,
-        "sampling": if server.supports_v2_features { "configurable" } else { "greedy" },
-        "contextSize": server.context
+        "reasoning": chat && backend.structured(),
+        "tools": chat && server.control.tools_ready(),
+        "sampling": if backend.sampling() { "configurable" } else { "greedy" },
+        "contextSize": limit
     }))
     .into_response()
 }
@@ -633,11 +781,11 @@ async fn residency(State(server): State<Arc<Server>>, headers: HeaderMap) -> Res
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
+    if !server.control.readiness().0 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     Json(json!({
-        "source": server.backend_name,
+        "source": server.control.backend.name(),
         "state": "loaded",
         "deviceUuid": server.gpu_uuid,
         "pid": std::process::id()
@@ -645,53 +793,97 @@ async fn residency(State(server): State<Arc<Server>>, headers: HeaderMap) -> Res
     .into_response()
 }
 
+const TRIM_UNOBSERVED: &str = "trim applied but slot observation unavailable";
+const CONTROL_BUDGET: Duration = Duration::from_secs(2);
+const CHAT_BUDGET: Duration = Duration::from_secs(300);
+
+fn wants_evidence(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-tachylite-evidence")
+        .is_some_and(|v| v == "1")
+}
+
+fn refusal(status: StatusCode, message: &'static str) -> Response {
+    (status, Json(json!({"error":{"message":message}}))).into_response()
+}
+
+impl Server {
+    async fn command<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Work,
+        project: impl FnOnce(T, &control::Pending) -> Value,
+    ) -> Response {
+        let (reply, rx) = oneshot::channel();
+        let work = make(reply);
+        let trim = matches!(work, Work::KvTrim { .. });
+        let mut pending = match self.control.submit(&self.requests, work, CONTROL_BUDGET) {
+            Ok(p) => p,
+            Err(code) => return refusal(code, "operation unavailable for this session"),
+        };
+        match pending.wait(rx).await {
+            Some(Ok(Ok(value))) => {
+                let body = project(value, &pending);
+                if pending.finish(Outcome::Success) {
+                    Json(body).into_response()
+                } else {
+                    refusal(StatusCode::SERVICE_UNAVAILABLE, "stale worker result")
+                }
+            }
+            Some(Ok(Err(msg))) if trim && msg == TRIM_UNOBSERVED => {
+                if pending.finish(Outcome::AppliedUnobserved) || pending.applied_unobserved() {
+                    refusal(StatusCode::BAD_GATEWAY, TRIM_UNOBSERVED)
+                } else {
+                    refusal(StatusCode::SERVICE_UNAVAILABLE, "stale trim result")
+                }
+            }
+            Some(Ok(Err(_))) => {
+                pending.finish(Outcome::Failed);
+                refusal(
+                    StatusCode::BAD_GATEWAY,
+                    "worker operation failed, outcome unconfirmed",
+                )
+            }
+            Some(Err(_)) => {
+                pending.finish(Outcome::Failed);
+                refusal(StatusCode::SERVICE_UNAVAILABLE, "worker unavailable")
+            }
+            None => {
+                pending.finish(Outcome::Uncertain);
+                if pending.applied_unobserved() {
+                    refusal(StatusCode::GATEWAY_TIMEOUT, TRIM_UNOBSERVED)
+                } else {
+                    refusal(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "worker deadline expired, outcome unconfirmed",
+                    )
+                }
+            }
+        }
+    }
+}
+
 async fn status(State(server): State<Arc<Server>>, headers: HeaderMap) -> Response {
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if wants_evidence(&headers) {
+        return Json(server.control.evidence()).into_response();
     }
-    let (reply, rx) = oneshot::channel();
-    match server.requests.try_send(Work::Status { reply }) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
-    match rx.await {
-        Ok(Ok(telemetry)) => Json(json!({
-            "arch": telemetry.arch,
-            "context_size": telemetry.context_size,
-            "kv_precision": telemetry.kv_precision,
-            "kv_bytes": telemetry.kv_bytes,
-            "elastic_kv_ceiling": telemetry.elastic_kv_ceiling,
-            "experts_by_card": telemetry.experts_by_card,
-            "off_card_expert_share": telemetry.off_card_expert_share,
-            "tier_hits": {
-                "gpu": telemetry.tier_hits.gpu,
-                "ram": telemetry.tier_hits.ram,
-                "ssd": telemetry.tier_hits.ssd
-            },
-            "drafter_active": telemetry.drafter_active
-        }))
-        .into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": {"message": msg}})),
-        )
-            .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    server.command(|reply| Work::Status { reply }, |telemetry,pending| {
+        pending.observe_native(&telemetry);
+        json!({
+            "arch":telemetry.arch,"context_size":telemetry.context_size,
+            "kv_precision":telemetry.kv_precision,"kv_bytes":telemetry.kv_bytes,
+            "elastic_kv_ceiling":telemetry.elastic_kv_ceiling,"experts_by_card":telemetry.experts_by_card,
+            "off_card_expert_share":telemetry.off_card_expert_share,"tier_hits":telemetry.tier_hits,
+            "drafter_active":telemetry.drafter_active
+        })
+    }).await
 }
 
 #[derive(Deserialize)]
 struct VramRequest {
     vram_reserve_mib: i64,
-    #[cfg(feature = "portable")]
     #[serde(default)]
     device: Option<u32>,
 }
@@ -700,103 +892,60 @@ async fn vram_status(State(server): State<Arc<Server>>, headers: HeaderMap) -> R
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     #[cfg(feature = "portable")]
-    if server.backend_name == "portable-strata" {
-        let (reply, rx) = oneshot::channel();
-        match server.requests.try_send(Work::VramQuery {
-            reserve_mib: None,
-            device: None,
-            reply,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                return StatusCode::TOO_MANY_REQUESTS.into_response();
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        }
-        return match rx.await {
-            Ok(Ok(value)) => Json(value).into_response(),
-            Ok(Err(msg)) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": msg}})),
+    if server.control.backend.supports(Operation::VramRead) {
+        return server
+            .command(
+                |reply| Work::VramQuery {
+                    reserve_mib: None,
+                    device: None,
+                    reply,
+                },
+                |v, _| v,
             )
-                .into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+            .await;
     }
-    (
+    refusal(
         StatusCode::NOT_IMPLEMENTED,
-        Json(json!({"error": {"message": "GET /v1/vram requires portable-strata"}})),
+        "GET /v1/vram requires portable-strata",
     )
-        .into_response()
 }
 
 async fn vram(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Bytes) -> Response {
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let Ok(req) = serde_json::from_slice::<VramRequest>(&bytes) else {
-        return bad_request("expected JSON {\"vram_reserve_mib\": N}");
+        return bad_request("expected a reserve in MiB");
     };
-    if req.vram_reserve_mib < 0 || req.vram_reserve_mib > MAX_VRAM_RESERVE_MIB {
+    if !(0..=MAX_VRAM_RESERVE_MIB).contains(&req.vram_reserve_mib) {
         return bad_request("vram_reserve_mib out of range");
     }
     #[cfg(feature = "portable")]
-    if server.backend_name == "portable-strata" {
-        let (reply, rx) = oneshot::channel();
-        match server.requests.try_send(Work::VramQuery {
-            reserve_mib: Some(req.vram_reserve_mib as u32),
-            device: req.device,
-            reply,
-        }) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                return StatusCode::TOO_MANY_REQUESTS.into_response();
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-        }
-        return match rx.await {
-            Ok(Ok(value)) => Json(value).into_response(),
-            Ok(Err(msg)) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": {"message": msg}})),
+    if server.control.backend == Backend::Portable {
+        return server
+            .command(
+                |reply| Work::VramQuery {
+                    reserve_mib: Some(req.vram_reserve_mib as u32),
+                    device: req.device,
+                    reply,
+                },
+                |v, _| v,
             )
-                .into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        };
+            .await;
     }
-    let (reply, rx) = oneshot::channel();
-    match server.requests.try_send(Work::Vram {
-        vram_reserve_mib: req.vram_reserve_mib,
-        reply,
-    }) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
+    if req.device.is_some() {
+        return bad_request("a native reserve cannot target one device");
     }
-    match rx.await {
-        Ok(Ok(expert_slots)) => Json(json!({ "expert_slots": expert_slots })).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": msg}})),
+    server
+        .command(
+            |reply| Work::Vram {
+                vram_reserve_mib: req.vram_reserve_mib,
+                reply,
+            },
+            |slots, _| json!({"expert_slots":slots}),
         )
-            .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .await
 }
 
 #[derive(Deserialize)]
@@ -808,42 +957,24 @@ async fn kv_trim(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: B
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if !server.control.backend.supports(Operation::Trim) {
+        return refusal(StatusCode::NOT_IMPLEMENTED, "kv trim requires native-v2");
     }
     let Ok(req) = serde_json::from_slice::<KvTrimRequest>(&bytes) else {
-        return bad_request("expected JSON {\"positions\": N}");
+        return bad_request("expected a position count");
     };
-    if req.positions < 0 || req.positions > server.context as i64 {
+    if req.positions < 0 || req.positions > server.control.readiness().2 as i64 {
         return bad_request("positions out of range");
     }
-    let (reply, rx) = oneshot::channel();
-    match server.requests.try_send(Work::KvTrim {
-        positions: req.positions,
-        reply,
-    }) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
-    match rx.await {
-        Ok(Ok(expert_slots)) => Json(json!({
-            "trimmed": true,
-            "positions": req.positions,
-            "expert_slots": expert_slots
-        }))
-        .into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": {"message": msg}})),
+    server
+        .command(
+            |reply| Work::KvTrim {
+                positions: req.positions,
+                reply,
+            },
+            |slots, _| json!({"trimmed":true,"positions":req.positions,"expert_slots":slots}),
         )
-            .into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+        .await
 }
 
 #[derive(Deserialize)]
@@ -869,6 +1000,8 @@ struct ChatRequest {
     chat_template_kwargs: ChatTemplateOptions,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 fn default_top_p() -> f64 {
@@ -886,12 +1019,16 @@ struct ChatMessageInput {
     tool_calls: Option<Value>,
     #[serde(default)]
     name: Option<String>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Default, Deserialize)]
 struct ChatTemplateOptions {
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -910,9 +1047,15 @@ pub(crate) struct ChatWork {
     pub(crate) messages: Vec<NormalizedMessage>,
     pub(crate) max_tokens: usize,
     pub(crate) sampling: SamplingConfigV2,
-    #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "native-v2", feature = "native-qwen4")),
+        allow(dead_code)
+    )]
     pub(crate) enable_thinking: bool,
-    #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "native-v2", feature = "native-qwen4")),
+        allow(dead_code)
+    )]
     pub(crate) tools: Option<Vec<Value>>,
     pub(crate) accepted: oneshot::Sender<Result<(), &'static str>>,
     pub(crate) events: mpsc::Sender<ChatEvent>,
@@ -934,10 +1077,25 @@ pub(crate) enum Work {
         reply: oneshot::Sender<Result<Value, String>>,
     },
     KvTrim {
-        #[cfg_attr(not(any(feature = "native-v2", feature = "native-qwen4")), allow(dead_code))]
+        #[cfg_attr(
+            not(any(feature = "native-v2", feature = "native-qwen4")),
+            allow(dead_code)
+        )]
         positions: i64,
         reply: oneshot::Sender<Result<i64, String>>,
     },
+}
+
+impl Work {
+    fn closed(&self) -> bool {
+        match self {
+            Work::Chat(w) => w.accepted.is_closed() || w.events.is_closed(),
+            Work::Status { reply } => reply.is_closed(),
+            Work::Vram { reply, .. } | Work::KvTrim { reply, .. } => reply.is_closed(),
+            #[cfg(feature = "portable")]
+            Work::VramQuery { reply, .. } => reply.is_closed(),
+        }
+    }
 }
 
 pub(crate) enum ChatEvent {
@@ -961,6 +1119,13 @@ fn flatten_content(value: &Value) -> Result<String, &'static str> {
         Value::Array(parts) => {
             let mut out = String::new();
             for part in parts {
+                if part
+                    .get("type")
+                    .is_some_and(|v| v != "text" && v != "input_text")
+                    || part.get("image_url").is_some()
+                {
+                    return Err("only text content parts are supported");
+                }
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                     out.push_str(text);
                 } else {
@@ -1012,8 +1177,26 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
     if !server.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !server.loaded.load(Ordering::Acquire) {
+    let backend = server.control.backend;
+    let (loaded, ready, limit) = server.control.readiness();
+    if !loaded {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if !ready {
+        #[cfg(feature = "portable")]
+        if backend == Backend::Portable {
+            return refusal(
+                StatusCode::NOT_IMPLEMENTED,
+                server
+                    .control
+                    .chat_reason()
+                    .unwrap_or(crate::portable_worker::MISSING_TOKENIZER_ERROR),
+            );
+        }
+        return refusal(
+            StatusCode::NOT_IMPLEMENTED,
+            "chat unavailable for this session",
+        );
     }
     let Ok(request) = serde_json::from_slice::<ChatRequest>(&bytes) else {
         return bad_request("a chat completion request is required");
@@ -1024,9 +1207,11 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
             Some("user" | "tool")
         )
         || request.max_tokens == 0
-        || request.max_tokens >= server.context
+        || request.max_tokens >= limit
     {
-        return bad_request("a user or tool turn and an output budget within the context are required");
+        return bad_request(
+            "a user or tool turn and an output budget within the context are required",
+        );
     }
 
     let sampling = SamplingConfigV2 {
@@ -1042,17 +1227,38 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
         return bad_request(msg);
     }
 
+    let portable_tools = backend == Backend::Portable && server.control.tools_ready();
+    let tool_turn = portable_tools
+        && request.tools.as_ref().is_some_and(|t| !t.is_empty())
+        && request.extra.get("tool_choice").is_none_or(|v| v != "none");
+    if !backend.structured() {
+        let thinking = request.enable_thinking == Some(true)
+            || request.chat_template_kwargs.enable_thinking == Some(true);
+        if thinking
+            || (!portable_tools && request.tools.as_ref().is_some_and(|v| !v.is_empty()))
+            || !request.chat_template_kwargs.extra.is_empty()
+            || request.extra.iter().any(|(k, v)| {
+                k != "model"
+                    && !(portable_tools && k == "tool_choice" && (v == "auto" || v == "none"))
+            })
+        {
+            return bad_request("this backend supports plain text chat only");
+        }
+        if !backend.sampling() && (!sampling.is_greedy() || request.seed.is_some())
+            || request.min_p != 0.0
+            || request.seed == Some(0)
+            || (sampling.is_greedy() && (request.top_k != 0 || request.top_p != 1.0))
+        {
+            return bad_request("requested sampling controls unavailable for this backend");
+        }
+    }
     let enable_thinking = request
         .enable_thinking
         .or(request.chat_template_kwargs.enable_thinking)
         .unwrap_or(false);
-    let tools = request.tools.filter(|t| !t.is_empty());
-
-    if !server.supports_v2_features
-        && (!sampling.is_greedy() || enable_thinking || tools.is_some())
-    {
-        return bad_request("native Qwen4 supports greedy text chat with thinking disabled");
-    }
+    let tools = request
+        .tools
+        .filter(|t| !t.is_empty() && (backend.structured() || tool_turn));
 
     let mut normalized = Vec::with_capacity(request.messages.len());
     for msg in &request.messages {
@@ -1060,6 +1266,24 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
             Ok(c) => c,
             Err(err) => return bad_request(err),
         };
+        if !backend.structured()
+            && ((!tool_turn && msg.tool_calls.is_some())
+                || msg.reasoning_content.is_some()
+                || (msg.name.is_some() && !(tool_turn && msg.role == "tool"))
+                || msg.extra.iter().any(|(k, v)| {
+                    !(tool_turn && msg.role == "tool" && k == "tool_call_id" && v.is_string())
+                })
+                || (!(tool_turn && msg.role == "tool")
+                    && !matches!(
+                        msg.role.as_str(),
+                        "system" | "user" | "assistant" | "developer"
+                    ))
+                || (backend == Backend::Portable
+                    && (msg.role == "developer"
+                        || CHAT_CONTROLS.iter().any(|s| content.contains(s)))))
+        {
+            return bad_request("message is incompatible with the plain text template");
+        }
         let tool_calls_json = msg
             .tool_calls
             .as_ref()
@@ -1073,29 +1297,48 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
         });
     }
 
+    #[cfg(feature = "portable")]
+    let tools = if tool_turn {
+        let mut declarations = tools.unwrap_or_default();
+        let ids: Vec<_> = request
+            .messages
+            .iter()
+            .map(|m| m.extra.get("tool_call_id").and_then(Value::as_str))
+            .collect();
+        if let Err(reason) =
+            crate::portable_worker::tools::validate(&mut declarations).and_then(|_| {
+                crate::portable_worker::tools::history(&mut normalized, &ids, &declarations)
+            })
+        {
+            return bad_request(reason);
+        }
+        Some(declarations)
+    } else {
+        tools
+    };
     let streaming = request.stream;
     let (accepted, checked) = oneshot::channel();
     let (events, mut output) = mpsc::channel(32);
-    match server.requests.try_send(Work::Chat(ChatWork {
-        messages: normalized,
-        max_tokens: request.max_tokens,
-        sampling,
-        enable_thinking,
-        tools,
-        accepted,
-        events,
-    })) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    }
-    match checked.await {
-        Ok(Ok(())) => {}
-        Ok(Err(message)) => {
+    let mut pending = match server.control.submit(
+        &server.requests,
+        Work::Chat(ChatWork {
+            messages: normalized,
+            max_tokens: request.max_tokens,
+            sampling,
+            enable_thinking,
+            tools,
+            accepted,
+            events,
+        }),
+        CHAT_BUDGET,
+    ) {
+        Ok(pending) => pending,
+        Err(code) => return refusal(code, "chat unavailable for this session"),
+    };
+    match pending.wait(checked).await {
+        Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(message))) => {
+            pending.finish(Outcome::Failed);
             #[cfg(feature = "portable")]
             if message == crate::portable_worker::MISSING_TOKENIZER_ERROR {
                 return (
@@ -1106,21 +1349,37 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
             }
             return bad_request(message);
         }
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        None => return StatusCode::GATEWAY_TIMEOUT.into_response(),
+        _ => {
+            pending.finish(Outcome::Failed);
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     }
 
     if streaming {
-        let stream_state = (output, 0usize);
+        let stream_state = (output, 0usize, pending);
         let events = futures_util::stream::unfold(Some(stream_state), |state| async {
-            let (mut receiver, mut tool_idx) = state?;
-            let event = match receiver.recv().await {
+            let (mut receiver, mut tool_idx, mut pending) = state?;
+            let next = pending.wait(receiver.recv()).await.flatten();
+            if matches!(next, Some(ChatEvent::Failed)) {
+                pending.finish(Outcome::Failed);
+                return Some((Err(io::Error::other("generation failed")), None));
+            }
+            if !pending.valid() {
+                pending.finish(Outcome::Uncertain);
+                return Some((Err(io::Error::other("stale or expired turn")), None));
+            }
+            let event = match next {
                 Some(ChatEvent::Reasoning(reasoning)) => {
                     let chunk = json!({
                         "object": "chat.completion.chunk",
                         "model": ALIAS,
                         "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]
                     });
-                    return Some((Ok(format!("data: {chunk}\n\n")), Some((receiver, tool_idx))));
+                    return Some((
+                        Ok(format!("data: {chunk}\n\n")),
+                        Some((receiver, tool_idx, pending)),
+                    ));
                 }
                 Some(ChatEvent::Text(content)) => {
                     let chunk = json!({
@@ -1128,7 +1387,10 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
                         "model": ALIAS,
                         "choices": [{"index": 0, "delta": {"content": content}}]
                     });
-                    return Some((Ok(format!("data: {chunk}\n\n")), Some((receiver, tool_idx))));
+                    return Some((
+                        Ok(format!("data: {chunk}\n\n")),
+                        Some((receiver, tool_idx, pending)),
+                    ));
                 }
                 Some(ChatEvent::ToolCall(tc)) => {
                     let idx = tool_idx;
@@ -1148,7 +1410,10 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
                             }
                         }]
                     });
-                    return Some((Ok(format!("data: {chunk}\n\n")), Some((receiver, tool_idx))));
+                    return Some((
+                        Ok(format!("data: {chunk}\n\n")),
+                        Some((receiver, tool_idx, pending)),
+                    ));
                 }
                 Some(ChatEvent::Complete {
                     finish,
@@ -1167,9 +1432,16 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
                         "usage": usage,
                         "timings": timings
                     });
-                    Ok(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    if pending.finish(Outcome::Success) {
+                        Ok(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+                    } else {
+                        Err(io::Error::other("stale or expired turn"))
+                    }
                 }
-                _ => Err(io::Error::other("native turn failed")),
+                _ => {
+                    pending.finish(Outcome::Failed);
+                    Err(io::Error::other("turn failed"))
+                }
             };
             Some((event, None))
         });
@@ -1183,7 +1455,16 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    while let Some(event) = output.recv().await {
+    while let Some(event) = pending.wait(output.recv()).await.flatten() {
+        // A retired worker may still have an error in its private output queue.
+        // Drain its bounded deltas only to recover that error, never to publish them.
+        if matches!(event, ChatEvent::Failed) {
+            pending.finish(Outcome::Failed);
+            return refusal(StatusCode::BAD_GATEWAY, "generation failed");
+        }
+        if !pending.valid() {
+            continue;
+        }
         match event {
             ChatEvent::Reasoning(r) => reasoning.push_str(&r),
             ChatEvent::Text(text) => content.push_str(&text),
@@ -1193,26 +1474,36 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
                 usage,
                 timings,
             } => {
-                // If backend emitted raw unparsed text (e.g. legacy qwen4), run parser defensively.
-                let (final_reasoning, final_content, final_tools) =
-                    if reasoning.is_empty() && tool_calls.is_empty() {
-                        let parsed = parse_assistant_output(&content, enable_thinking);
-                        (parsed.reasoning_content, parsed.content, parsed.tool_calls)
+                if !pending.finish(Outcome::Success) {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                // Plain workers have already produced visible text, including literal tags.
+                let (final_reasoning, final_content, final_tools) = if tool_turn {
+                    (
+                        None,
+                        (!content.is_empty() || tool_calls.is_empty()).then_some(content),
+                        tool_calls,
+                    )
+                } else if !backend.structured() {
+                    (None, Some(content), Vec::new())
+                } else if reasoning.is_empty() && tool_calls.is_empty() {
+                    let parsed = parse_assistant_output(&content, enable_thinking);
+                    (parsed.reasoning_content, parsed.content, parsed.tool_calls)
+                } else {
+                    let r = if reasoning.trim().is_empty() {
+                        None
                     } else {
-                        let r = if reasoning.trim().is_empty() {
-                            None
-                        } else {
-                            Some(reasoning.trim().to_string())
-                        };
-                        let c = if content.trim().is_empty() && !tool_calls.is_empty() {
-                            None
-                        } else if content.trim().is_empty() {
-                            Some(String::new())
-                        } else {
-                            Some(content.trim().to_string())
-                        };
-                        (r, c, tool_calls)
+                        Some(reasoning.trim().to_string())
                     };
+                    let c = if content.trim().is_empty() && !tool_calls.is_empty() {
+                        None
+                    } else if content.trim().is_empty() {
+                        Some(String::new())
+                    } else {
+                        Some(content.trim().to_string())
+                    };
+                    (r, c, tool_calls)
+                };
 
                 let mut message = json!({
                     "role": "assistant",
@@ -1242,35 +1533,41 @@ async fn chat(State(server): State<Arc<Server>>, headers: HeaderMap, bytes: Byte
                 }))
                 .into_response();
             }
-            ChatEvent::Failed => break,
+            ChatEvent::Failed => unreachable!("failure handled before stale replies"),
         }
     }
-    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    if pending.finish(Outcome::Failed) {
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE.into_response()
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tachylite_blackwell::v2::{CardExpertsV2, TierHitsV2};
 
-    const BEARER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    pub(crate) const BEARER: &str =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn spawn_mock_worker() -> (Arc<Server>, tokio::task::JoinHandle<()>) {
-        let (requests, mut queue) = mpsc::channel::<Work>(8);
-        let loaded = Arc::new(AtomicBool::new(true));
+        let (requests, mut queue) = mpsc::channel::<Dispatch>(1);
+        let control = Control::new(Backend::NativeV2, 32_768, Value::Null);
+        control.ready(32_768, true, None);
         let server = Arc::new(Server {
             bearer: BEARER.into(),
-            context: 32_768,
             gpu_uuid: "GPU-f679838b-5590-b573-0fef-5b8acb8f38d6".into(),
-            backend_name: "native-v2",
-            supports_v2_features: true,
-            loaded: Arc::clone(&loaded),
+            control,
             requests,
         });
 
         let handle = tokio::spawn(async move {
             let mut slots: i64 = 4096;
-            while let Some(work) = queue.recv().await {
+            while let Some(dispatch) = queue.recv().await {
+                let Some((work, _running)) = dispatch.start() else {
+                    continue;
+                };
                 match work {
                     Work::Status { reply } => {
                         let _ = reply.send(Ok(TelemetryV2 {
@@ -1344,7 +1641,7 @@ mod tests {
         (server, handle)
     }
 
-    async fn http_roundtrip(
+    pub(crate) async fn http_roundtrip(
         server: Arc<Server>,
         method: &str,
         uri: &str,
@@ -1412,7 +1709,10 @@ mod tests {
             .unwrap()
             .parse::<u16>()
             .unwrap();
-        (StatusCode::from_u16(status_code).unwrap(), body_part.to_string())
+        (
+            StatusCode::from_u16(status_code).unwrap(),
+            body_part.to_string(),
+        )
     }
 
     #[tokio::test]
@@ -1420,6 +1720,10 @@ mod tests {
         let (server, _worker) = spawn_mock_worker();
         let wrong = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
         for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/capabilities"),
+            ("GET", "/v1/residency"),
+            ("GET", "/v1/vram"),
             ("GET", "/v1/status"),
             ("POST", "/v1/vram"),
             ("POST", "/v1/kv/trim"),
@@ -1440,8 +1744,14 @@ mod tests {
     async fn status_vram_and_kv_trim_endpoints_return_expected_json() {
         let (server, _worker) = spawn_mock_worker();
 
-        let (code, body) =
-            http_roundtrip(Arc::clone(&server), "GET", "/v1/status", Some(BEARER), vec![]).await;
+        let (code, body) = http_roundtrip(
+            Arc::clone(&server),
+            "GET",
+            "/v1/status",
+            Some(BEARER),
+            vec![],
+        )
+        .await;
         assert_eq!(code, StatusCode::OK);
         let status_json: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(status_json["arch"], "qwen4exp");
@@ -1569,23 +1879,249 @@ mod tests {
         assert!(sse_body.contains("data: [DONE]"));
     }
 
+    mod contracts;
+
+    pub(crate) fn portable_fixture() -> (Arc<Server>, Arc<Control>, mpsc::Receiver<Dispatch>) {
+        let (requests, queue) = mpsc::channel(1);
+        let control = Control::new(Backend::Portable, 16, Value::Null);
+        let server = Arc::new(Server {
+            bearer: BEARER.into(),
+            gpu_uuid: "portable".into(),
+            control: control.clone(),
+            requests,
+        });
+        (server, control, queue)
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn strata_kv_requests_reach_only_the_matching_dialect() {
+        use crate::portable_worker::launch_spec_from_config;
+        use std::ffi::OsString;
+        use std::fs;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("strata-kv-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for name in [
+            "model.gguf",
+            "model.basalt",
+            "strata.exe",
+            "index.txt",
+            "native_experts.txt",
+        ] {
+            fs::write(dir.join(name), b"test only").unwrap();
+        }
+        fs::write(dir.join("dense.bin"), b"strata pack map v1\n").unwrap();
+        let launch = |dialect: Option<StrataDialect>, extra: &[&str]| {
+            let mut args = [
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "18080",
+                "--api-key",
+                BEARER,
+                "--ctx-size",
+                "4096",
+                "--batch-size",
+                "256",
+                "--ple-io",
+                "direct",
+                "--model",
+            ]
+            .map(OsString::from)
+            .to_vec();
+            if let Some(dialect) = dialect {
+                args.push(dir.join("model.gguf").into());
+                args.push("--strata-bin".into());
+                args.push(dir.join("strata.exe").into());
+                if dialect != StrataDialect::Legacy {
+                    args.extend(["--strata-dialect", dialect.label()].map(OsString::from));
+                }
+                if dialect == StrataDialect::V0242Main {
+                    args.push("--strata-pack".into());
+                    args.push(dir.as_os_str().to_owned());
+                }
+            } else {
+                args.push(dir.join("model.basalt").into());
+            }
+            args.extend(extra.iter().copied().map(OsString::from));
+            LaunchConfig::parse(args)
+        };
+        assert!(launch(None, &["--strata-kv", "fp16"]).is_err());
+        let native = launch(None, &["--kv", "k8v5"]).unwrap();
+        assert_eq!(
+            session(Backend::NativeV2, &native).evidence()["launch"]["requested_kv"],
+            "k8v5"
+        );
+        let formats = [
+            "auto", "fp16", "bf16", "int8", "fp8", "k8v4", "q8_0", "q5_0", "q4_0", "q4_1", "nvfp4",
+            "q3", "k8v5", "",
+        ];
+        for (dialect, allowed) in [
+            (
+                StrataDialect::V0242Main,
+                &["fp16", "bf16", "int8", "fp8", "q4_0", "k8v4"][..],
+            ),
+            (
+                StrataDialect::V0242Muse,
+                &["auto", "fp16", "q8_0", "q5_0", "q4_0", "q4_1", "nvfp4"][..],
+            ),
+            (StrataDialect::Legacy, &[][..]),
+        ] {
+            let check = |cfg: LaunchConfig, requested: Option<&str>| {
+                let evidence = session(Backend::Portable, &cfg).evidence();
+                assert_eq!(
+                    evidence["launch"].get("requested_kv"),
+                    Some(&json!(requested))
+                );
+                assert_eq!(evidence["launch"].get("effective_kv"), Some(&Value::Null));
+                let spec = launch_spec_from_config(&cfg).unwrap();
+                let args = spec.build_args_for(dialect).unwrap();
+                assert_eq!(
+                    args.iter().filter(|s| *s == "--kv").count(),
+                    usize::from(requested.is_some())
+                );
+                assert!(!args.iter().any(|s| s == "--strata-kv" || s == "--kv-swa"));
+                if let Some(value) = requested {
+                    assert!(args.windows(2).any(|pair| pair == ["--kv", value]));
+                }
+            };
+            check(launch(Some(dialect), &[]).unwrap(), None);
+            for format in formats {
+                let parsed = launch(Some(dialect), &["--strata-kv", format]);
+                assert_eq!(
+                    parsed.is_ok(),
+                    allowed.contains(&format),
+                    "{dialect:?} {format}"
+                );
+                if let Ok(cfg) = parsed {
+                    check(cfg, Some(format));
+                }
+            }
+            for other in ["--kv", "--strata-kv"] {
+                assert!(launch(Some(dialect), &["--strata-kv", "fp16", other, "fp16"]).is_err());
+            }
+        }
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn strata_kv_evidence_only_publishes_consistent_reports_while_ready() {
+        use StrataDialect::{V0242Main as Main, V0242Muse as Muse};
+        for (dialect, request, report, effective) in [
+            (Main, None, Some(("fp16", None)), Some("fp16")),
+            (Main, Some("k8v4"), Some(("k8v4", None)), Some("k8v4")),
+            (Main, Some("int8"), Some(("fp16", None)), None),
+            (
+                Muse,
+                Some("auto"),
+                Some(("q5_0", Some("fp16"))),
+                Some("q5_0"),
+            ),
+            (Muse, Some("q4_1"), Some(("q4_0", Some("fp16"))), None),
+            (Muse, Some("q4_1"), None, None),
+        ] {
+            let launch = json!({"requested_kv":request,"effective_kv":null});
+            let c = Control::new(Backend::Portable, 16, launch.clone());
+            c.portable_protocol(dialect, None, report);
+            assert_eq!(c.evidence()["launch"], launch);
+            c.portable_ready(13, true, true, false, false, 1);
+            c.portable_protocol(dialect, None, Some(("bf16", None)));
+            let ready = c.evidence();
+            assert_eq!(ready["launch"]["requested_kv"], json!(request));
+            assert_eq!(ready["launch"]["effective_kv"], json!(effective));
+            assert_eq!(
+                ready["launch"]["effective_kv_source"],
+                json!(effective.map(|_| "strata_info"))
+            );
+            assert_eq!(
+                ready["launch"]["effective_kv_swa"],
+                json!(effective.and(report).and_then(|(_, swa)| swa))
+            );
+            assert_eq!(ready["observation"], Value::Null);
+            c.retire();
+            assert_eq!(c.evidence()["launch"], launch);
+        }
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn stock_strata_gpu_pin_requires_one_matching_uuid() {
+        use std::env::VarError;
+
+        const GPU: &str = "GPU-12345678-90ab-cdef-0123-456789abcdef";
+        const OTHER_GPU: &str = "GPU-abcdef01-2345-6789-abcd-ef0123456789";
+        for dialect in [StrataDialect::V0242Main, StrataDialect::V0242Muse] {
+            assert_eq!(
+                portable_gpu_pin(dialect, Ok(GPU.into()), Ok(GPU.to_ascii_uppercase())).unwrap(),
+                GPU,
+            );
+            assert_eq!(
+                portable_gpu_pin(dialect, Err(VarError::NotPresent), Ok("0,1".into())).unwrap(),
+                "portable",
+            );
+            for (pin, visible) in [
+                (Ok(GPU.into()), Err(VarError::NotPresent)),
+                (Ok(GPU.into()), Ok(OTHER_GPU.into())),
+                (Ok(GPU.into()), Ok(format!("{GPU},{OTHER_GPU}"))),
+                (Ok(GPU.into()), Ok("0".into())),
+                (Ok("GPU-12345678".into()), Ok("GPU-12345678".into())),
+                (Ok("".into()), Ok("".into())),
+                (Ok(GPU.into()), Err(VarError::NotUnicode("fixture".into()))),
+                (Err(VarError::NotUnicode("fixture".into())), Ok(GPU.into())),
+                (
+                    Err(VarError::NotPresent),
+                    Err(VarError::NotUnicode("fixture".into())),
+                ),
+            ] {
+                assert_eq!(
+                    portable_gpu_pin(dialect, pin, visible).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "portable")]
+    #[test]
+    fn legacy_strata_gpu_metadata_keeps_its_existing_fallback() {
+        use std::env::VarError;
+
+        assert_eq!(
+            portable_gpu_pin(
+                StrataDialect::Legacy,
+                Ok("legacy-device".into()),
+                Err(VarError::NotPresent),
+            )
+            .unwrap(),
+            "legacy-device",
+        );
+        assert_eq!(
+            portable_gpu_pin(
+                StrataDialect::Legacy,
+                Err(VarError::NotUnicode("fixture".into())),
+                Err(VarError::NotUnicode("fixture".into())),
+            )
+            .unwrap(),
+            "portable",
+        );
+    }
+
     #[cfg(feature = "portable")]
     #[tokio::test]
     async fn portable_vram_endpoints_and_501_missing_tokenizer_work() {
-        let (requests, mut queue) = mpsc::channel::<Work>(8);
-        let loaded = Arc::new(AtomicBool::new(true));
-        let server = Arc::new(Server {
-            bearer: BEARER.into(),
-            context: 16_384,
-            gpu_uuid: "portable".into(),
-            backend_name: "portable-strata",
-            supports_v2_features: true,
-            loaded,
-            requests,
-        });
+        let (server, control, mut queue) = portable_fixture();
+        control.ready(16, false, None);
 
         let _worker = tokio::spawn(async move {
-            while let Some(work) = queue.recv().await {
+            while let Some(dispatch) = queue.recv().await {
+                let Some((work, _running)) = dispatch.start() else {
+                    continue;
+                };
                 match work {
                     Work::VramQuery {
                         reserve_mib,

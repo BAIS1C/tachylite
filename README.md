@@ -1,6 +1,14 @@
 # Tachylite
 
-Tachylite is a standalone MIT-licensed Rust inference runtime for local LLMs. It provides a six-crate workspace covering model architecture metadata, 3-tier GPU/RAM/SSD residency planning, backend admission contracts, a native Windows Blackwell CUDA backend, a portable non-Blackwell backend, and a local OpenAI-compatible HTTP/SSE server.
+Tachylite is a standalone Rust inference runtime for local LLMs, licensed under [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). It runs an OpenAI-compatible local HTTP/SSE server with native Blackwell and portable GGUF backends, plus planning for GPU, RAM and disk residency.
+
+## RTX 5090 qualification
+
+[Measurements, prompt lengths and test limits](docs/benchmarks/2026-12-30-rtx5090/README.md) · [Run the standalone tests](tools/qualification/README.md)
+
+Qwen4-35B-A3B and Muse-Glimmer 1.5 30B completed real GGUF chat and tool calls on one Windows RTX 5090. The tests cover DFlash-2, cache precision, JSON and streaming responses. Separate instrumented builds tested CUDA Graphs. The DeepSeek V4.1 Flash native test covers loading, cache reuse, trimming and a two-token response.
+
+The next performance target is long-context drafting. At 248,011 to 248,012 input tokens, Qwen4 with INT8 KV decoded at 73.17 tok/s with drafting off and 64.84 tok/s with DFlash-2. We are testing shorter draft windows and a fallback to ordinary decoding when verification costs more than it saves.
 
 ## Architecture
 
@@ -8,7 +16,7 @@ Tachylite is a standalone MIT-licensed Rust inference runtime for local LLMs. It
 - **`tachylite-residency`** — Deterministic 3-tier (`FullGpu`, `HostRamPin`, `DiskStream`) expert and KV residency planner with trace replay.
 - **`tachylite-backend-api`** — Hardware admission rules, session contracts, and parity tests.
 - **`tachylite-blackwell`** — Native Windows Blackwell (`sm_120`) C++/CUDA attach seam against an unmodified, pinned [Basalt](https://github.com/jesdga95/basalt) donor (`v0.11.0`, commit `14a54d72362ff3c92d15acc19fd3054cf20bc3b6`), with `BASALT_MODELS=all` covering 10 compiled families (`qwen4exp`, `qwen35`/`qwen35moe`, `deepseek41`, `inkling2`, `gemma4`, `museglimmer`, `mistral5`, `ernie55`, `glm5next`, `hy4flash`).
-- **`tachylite-portable`** — Non-Blackwell hardware admission (`sm_75`/`sm_86`/`sm_89`/AMD/Intel/Apple/CPU), [Strata](https://github.com/TeksEdge/strata) `v0.2.42` `--serve` native process driver, and portable GGUF worker integration (Slices 1–2 implemented; live physical GGUF multi-GPU qualification in progress).
+- **`tachylite-portable`** supports hardware admission, process management and a pinned Strata `v0.2.42` GGUF worker. Hardware admission alone does not prove execution on a device.
 - **`tachylite-server`** — Localhost HTTP/SSE server (`POST /v1/chat/completions`, `GET /v1/status`, `POST /v1/vram`, `POST /v1/kv/trim`), constant-time bearer auth, Blackwell + Portable worker dispatch, Muse Glimmer / DeepSeek DSML / Qwen tool & thinking parsers, and dynamic VRAM reservation handoff.
 
 ### Upstream Donor Policy
@@ -18,7 +26,7 @@ Tachylite keeps upstream native donors unmodified and pinned by commit hash. All
 ### Qualification Honesty
 
 - **Blackwell (`tachylite-blackwell`, Basalt `v0.11.0`):** Compiling all 10 model families is not a claim that all 10 have passed live multi-card qualification. DeepSeek V4.1 Flash (`272.8 GB` `.basalt`) has passed live RTX 5090 3-tier smoke verification; see [BENCHMARKS.md](BENCHMARKS.md).
-- **Portable (`tachylite-portable`, Strata `v0.2.42`):** Slices 1 and 2 (non-Blackwell admission, process driver, HTTP/SSE worker, and `/v1/vram` reservation contract) are implemented and unit-tested. Live physical GGUF inference qualification across 4 GB–32 GB GPUs is open.
+- **Portable (`tachylite-portable`, Strata `v0.2.42`)** has real single-GPU GGUF receipts on the RTX 5090. Other hardware, including RTX 3090 and AMD model inference, still needs independent qualification.
 
 ## Active Directions (See GitHub Discussions)
 
@@ -30,6 +38,8 @@ Work on Tachylite's next engine capabilities is tracked openly in [GitHub Discus
 
 ## Development
 
+Read the [standalone runtime contracts](docs/wiki/modules/tachylite-runtime.md) for operation readiness, supported portable chat profiles, the optional evidence response and offline regression checks. The default server build selects no executor. Run the portable server suite separately with `cargo test --locked --offline -p tachylite-server --features portable`.
+
 Use Rust with edition 2024 support. Run the workspace unit and contract tests with:
 
 ```bash
@@ -40,7 +50,7 @@ cargo test --locked --workspace
 
 Requires Visual Studio C++ build tools, CMake, Ninja, CUDA 13.5 toolkit, and a clean pinned checkout of Basalt `v0.11.0` (`14a54d72362ff3c92d15acc19fd3054cf20bc3b6`).
 
-Run `tachylite-blackwell/native/build.ps1` with `-BasaltSource`, `-BuildDirectory`, and `-CudaToolkit`. Point `TACHYLITE_CUDA_TOOLKIT` at that toolkit and `TACHYLITE_V2_LIBRARY_DIR` at the generated import library directory, then build the server:
+Run `tachylite-blackwell/native/build.ps1` with `-BasaltSource`, `-BuildDirectory`, and `-CudaToolkit`. Point `TACHYLITE_CUDA_TOOLKIT` at that toolkit and `TACHYLITE_NATIVE_LIBRARY_DIR` at the generated import library directory. Verify that the loaded DLL comes from the same bridge revision. ABI 2 alone cannot identify the prefix-history fix. Then build the server:
 
 ```bash
 cargo build --release --locked -p tachylite-server --features native-v2
@@ -50,6 +60,6 @@ Native builds link `cudart_static` statically and load `cublas64_13.dll` and `cu
 
 ## License
 
-MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Preserve upstream notices when distributing native builds.
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE) applies to original Tachylite work in this revision. Third-party components retain their own licenses. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the Basalt MIT notice and native distribution requirements.
 
 — BAIS1C

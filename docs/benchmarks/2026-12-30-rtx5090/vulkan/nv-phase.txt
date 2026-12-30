@@ -1,0 +1,68 @@
+Codex Desktop GPT-6 (gpt-6) PhaseAttn v3 synthetic D=128 KV=128 Q=3
+probe=2 build=patched main_thread=102456
+adapter index=0 pci=10de:2b85 api=1.4 driver=2605432832 storage16=1 name="NVIDIA GeForce RTX 5090"
+adapter index=1 pci=1002:13c0 api=1.4 driver=8388961 storage16=1 name="AMD Radeon(TM) Graphics"
+ggml_vulkan: Found 1 Vulkan devices:
+ggml_vulkan: 0 = NVIDIA GeForce RTX 5090 (NVIDIA) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | fp4: 1 | warp size: 32 | shared memory: 49152 | int dot: 1 | matrix cores: NV_coopmat2v
+selected requested=10de:2b85 physical=0 visible=0 name="NVIDIA GeForce RTX 5090"
+compute backend=Vulkan0 filter=phase
+op=all
+begin type=phase_q3
+stage=allocate op=CPY output=phase_q3
+graph nodes=1 tensor_bytes=72192
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=submit thread=102456
+stage=fence
+stage=readback
+result bytes=6656 zeros=10 sentinel=56
+packed op=cast bytes=6656 code_byte_mismatches=0 scale_differences=0 max_scale_ulp=0
+stage=free
+stage=allocate op=CPY output=f32
+graph nodes=1 tensor_bytes=72192
+stage=initialize
+stage=upload type=phase_q3 bytes=6656
+stage=submit thread=102456
+stage=fence
+stage=readback
+result bytes=65536 zeros=85 sentinel=165
+compare op=cast_f32 n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.004 rel_l2_limit=0.0015
+stage=free
+stage=allocate op=SET_ROWS output=phase_q3
+graph nodes=1 tensor_bytes=72704
+stage=initialize
+stage=upload type=f32 bytes=65536
+stage=upload type=i32 bytes=512
+stage=submit thread=102456
+stage=fence
+stage=readback
+result bytes=6656 zeros=10 sentinel=56
+packed op=set_rows bytes=6656 code_byte_mismatches=0 scale_differences=0 max_scale_ulp=0
+stage=free
+stage=allocate op=GET_ROWS output=f32
+graph nodes=1 tensor_bytes=72704
+stage=initialize
+stage=upload type=phase_q3 bytes=6656
+stage=upload type=i32 bytes=512
+stage=submit thread=102456
+stage=fence
+stage=readback
+result bytes=65536 zeros=85 sentinel=165
+compare op=get_rows n=16384 max_abs=0 rel_l2=0 max_abs_limit=0.006 rel_l2_limit=0.002
+stage=free
+pass type=phase_q3
+begin attention K=phase_q3 V=phase_e8 source=quantized
+stage=allocate op=FLASH_ATTN_EXT output=f32
+graph nodes=1 tensor_bytes=12032
+stage=initialize
+stage=upload type=f32 bytes=1536
+stage=upload type=phase_q3 bytes=6656
+stage=upload type=phase_e8 bytes=2304
+stage=submit thread=102456
+stage=fence
+stage=readback
+result bytes=1536 zeros=1536 sentinel=0
+compare op=flash_attn_ext n=384 max_abs=0.50389671 rel_l2=1 max_abs_limit=0.01 rel_l2_limit=0.01
+stage=free
+FAIL flash_attn_ext tolerance exceeded
+exit nv-phase 1

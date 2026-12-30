@@ -1,0 +1,19 @@
+{"event": "identity", "sgt": "2026-12-30T15:08:17.284+08:00", "t": 0.668, "operator": "Codex Desktop GPT-6 (gpt-6)", "sha256": "e33677e3c9f8075d17ffeadbcf474e354b07bb50a5cea779c419f54ada5d90a6", "model": "DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt", "bytes": 272827984796, "dll_sha256": "5807e24ef7147ea88f837ca785f654f87d116acdb7a242c6de6a20b20e13f56f"}
+{"event": "http_ready", "sgt": "2026-12-30T15:09:23.369+08:00", "elapsed": 65.599}
+{"event": "check", "sgt": "2026-12-30T15:09:23.369+08:00", "t": 66.754, "label": "loaded matching DLL", "passed": true}
+{"event": "check", "sgt": "2026-12-30T15:09:23.407+08:00", "t": 66.793, "label": "native v2 ready", "passed": true}
+{"event": "check", "sgt": "2026-12-30T15:09:23.408+08:00", "t": 66.793, "label": "launch", "passed": true}
+{"event": "http", "sgt": "2026-12-30T15:10:21.076+08:00", "elapsed": 57.6685, "path": "/v1/chat/completions", "status": 200, "prompt_tokens": 19, "cache_n": 0, "predicted_n": 2}
+{"event": "check", "sgt": "2026-12-30T15:10:21.076+08:00", "t": 124.463, "label": "cold JSON", "passed": true}
+{"event": "http", "sgt": "2026-12-30T15:10:21.196+08:00", "elapsed": 0.1197, "path": "/v1/chat/completions", "status": 200, "prompt_tokens": 19, "cache_n": 18, "predicted_n": 2}
+{"event": "check", "sgt": "2026-12-30T15:10:21.196+08:00", "t": 124.583, "label": "warm JSON", "passed": true}
+{"event": "check", "sgt": "2026-12-30T15:10:21.196+08:00", "t": 124.583, "label": "warm prefix", "passed": true}
+{"event": "http", "sgt": "2026-12-30T15:10:21.307+08:00", "elapsed": 0.1106, "path": "/v1/chat/completions", "status": 200, "prompt_tokens": 19, "cache_n": 18, "predicted_n": 2}
+{"event": "check", "sgt": "2026-12-30T15:10:21.307+08:00", "t": 124.694, "label": "SSE parity", "passed": true}
+{"event": "check", "sgt": "2026-12-30T15:10:21.311+08:00", "t": 124.698, "label": "trim", "passed": true}
+{"event": "http", "sgt": "2026-12-30T15:10:23.433+08:00", "elapsed": 2.1218, "path": "/v1/chat/completions", "status": 200, "prompt_tokens": 19, "cache_n": 0, "predicted_n": 2}
+{"event": "check", "sgt": "2026-12-30T15:10:23.433+08:00", "t": 126.82, "label": "post trim", "passed": true}
+{"event": "check", "sgt": "2026-12-30T15:10:23.433+08:00", "t": 126.82, "label": "trim reset", "passed": true}
+{"event": "http_cleanup", "sgt": "2026-12-30T15:10:24.076+08:00", "t": 127.463, "server_exit": 1, "process_exited": true, "min_commit_free_mib": 15351, "min_physical_free_mib": 61979}
+{"event": "placement", "sgt": "2026-12-30T15:10:24.077+08:00", "t": 127.464, "auto_ram_reserve_mib": 36676, "physical_free_mib": 69217, "commit_free_mib": 39731, "dedicated_vram_mib": 32580, "floor_gib": 45.8, "tier_free_gib": 26.9, "total_per_layer": 384, "main": 29, "second": 0, "ram": 0, "file": 355, "ram_gib": 0.0}
+{"event": "summary", "sgt": "2026-12-30T15:10:24.077+08:00", "t": 127.464, "passed": true, "failures": []}

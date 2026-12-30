@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "dropped": 0,
+  "events": [
+    {"sequence":1,"tick_us":0,"epoch":1,"job":null,"operation":null,"transition":"requested"},
+    {"sequence":2,"tick_us":1,"epoch":1,"job":null,"operation":null,"transition":"admitted"},
+    {"sequence":3,"tick_us":2,"epoch":1,"job":null,"operation":null,"transition":"loading"},
+    {"sequence":4,"tick_us":3,"epoch":1,"job":null,"operation":null,"transition":"ready"},
+    {"sequence":5,"tick_us":4,"epoch":1,"job":1,"operation":"chat","transition":"queued"},
+    {"sequence":6,"tick_us":5,"epoch":1,"job":1,"operation":"chat","transition":"running"},
+    {"sequence":7,"tick_us":6,"epoch":1,"job":1,"operation":"chat","transition":{"terminal":"success"}},
+    {"sequence":8,"tick_us":7,"epoch":1,"job":1,"operation":"chat","transition":"released"},
+    {"sequence":9,"tick_us":8,"epoch":1,"job":2,"operation":"chat","transition":"queued"},
+    {"sequence":10,"tick_us":9,"epoch":1,"job":2,"operation":"chat","transition":"running"},
+    {"sequence":11,"tick_us":10,"epoch":1,"job":2,"operation":"chat","transition":"cancelling"},
+    {"sequence":12,"tick_us":500010,"epoch":1,"job":2,"operation":"chat","transition":{"terminal":"uncertain"}},
+    {"sequence":13,"tick_us":500011,"epoch":1,"job":null,"operation":null,"transition":"retired"},
+    {"sequence":14,"tick_us":500012,"epoch":1,"job":2,"operation":"chat","transition":"released"},
+    {"sequence":15,"tick_us":500013,"epoch":1,"job":null,"operation":null,"transition":"reaped"}
+  ]
+}

@@ -1,5 +1,8 @@
 //! Multi-model native Blackwell runtime (v2 ABI over Basalt v0.11.0).
 
+#[path = "host_memory.rs"]
+mod host_memory;
+
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,16 +146,8 @@ unsafe extern "C" {
         out_draft_accepted: *mut i32,
     ) -> i32;
     fn tachylite_v2_kv_trim(session: *mut c_void, positions: i64) -> i32;
-    fn tachylite_v2_set_vram_reserve(
-        session: *mut c_void,
-        mib: i64,
-        out_slots: *mut i64,
-    ) -> i32;
-    fn tachylite_v2_set_low_memory(
-        session: *mut c_void,
-        low: i32,
-        out_slots: *mut i64,
-    ) -> i32;
+    fn tachylite_v2_set_vram_reserve(session: *mut c_void, mib: i64, out_slots: *mut i64) -> i32;
+    fn tachylite_v2_set_low_memory(session: *mut c_void, low: i32, out_slots: *mut i64) -> i32;
     fn tachylite_v2_telemetry(session: *mut c_void, out_stats: *mut RawTelemetry) -> i32;
 }
 
@@ -165,6 +160,8 @@ pub struct ManagedOptionsV2 {
     pub spec: Option<u32>,
     pub expert_cache: Option<std::num::NonZeroU32>,
     pub vram_reserve_mib: Option<std::num::NonZeroU32>,
+    /// When omitted on Windows, DeepSeek 4.1 includes a host commit allowance
+    /// for device allocations. An explicit MiB value always passes through.
     pub ram_reserve_mib: Option<std::num::NonZeroU32>,
     pub gpu_mode: GpuModeV2,
 }
@@ -180,7 +177,7 @@ pub struct ChatMessageV2 {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
-    Probe(#[from] crate::ProbeError),
+    Probe(#[from] ProbeError),
     #[error("native ABI version mismatch: expected {expected}, found {found}")]
     AbiMismatch { expected: i32, found: i32 },
     #[error("a readable .basalt pack, prompt and output budget within the context are required")]
@@ -444,7 +441,15 @@ impl SessionV2 {
         } else {
             0
         };
-        let boundaries = if reuse > 0 { vec![reuse] } else { Vec::new() };
+        let cut = [reuse];
+        let boundaries = if reuse > 0 && (reuse as usize) < prefix {
+            &cut[..]
+        } else {
+            &[]
+        };
+        // Preparing may replace the native checkpoint. Publish a new hint only
+        // after the turn succeeds, including all cancellation checks.
+        self.checkpoint.clear();
         let start = Instant::now();
         let mut cached = 0i32;
         let mut checkpoint_bytes = 0usize;
@@ -461,8 +466,7 @@ impl SessionV2 {
                 &mut checkpoint_bytes,
             )
         };
-        if status != 0 {
-            self.checkpoint.clear();
+        if status != 0 || !(cached == 0 || cached == reuse) {
             return Err(Error::Prefill);
         }
         if !continue_turn(None, "") {
@@ -508,7 +512,7 @@ impl SessionV2 {
                     &mut accepted,
                 )
             };
-            if rc != 0 || count <= 0 {
+            if rc != 0 || !(1..=max_win as i32).contains(&count) {
                 return Err(Error::Decode(pos));
             }
             draft_offered += offered.max(0) as usize;
@@ -527,9 +531,11 @@ impl SessionV2 {
                 pos += 1;
                 anchor = tok;
                 let piece = if emit_text && !stop_tokens.contains(&tok) {
-                    let plain = Self::detokenize_raw(self.native, &[tok], false).unwrap_or_default();
+                    let plain =
+                        Self::detokenize_raw(self.native, &[tok], false).unwrap_or_default();
                     if plain.is_empty() && self.info.arch == "museglimmer" {
-                        let special = Self::detokenize_raw(self.native, &[tok], true).unwrap_or_default();
+                        let special =
+                            Self::detokenize_raw(self.native, &[tok], true).unwrap_or_default();
                         if !special.is_empty() {
                             format!("{}{}", crate::v2::SPECIAL_TOKEN_MARK, special)
                         } else {
@@ -554,10 +560,8 @@ impl SessionV2 {
             }
         }
 
-        if checkpoint_bytes > 0 {
+        if checkpoint_bytes > 0 && prefix > 0 {
             self.checkpoint = ids[..prefix].to_vec();
-        } else {
-            self.checkpoint.clear();
         }
 
         Ok(TurnV2 {
@@ -565,7 +569,7 @@ impl SessionV2 {
             prefill,
             first_token,
             decode: decode_start.elapsed(),
-            cached_prompt_tokens: cached.max(0) as usize,
+            cached_prompt_tokens: cached as usize,
             checkpoint_bytes,
             draft_offered,
             draft_accepted,
@@ -573,12 +577,16 @@ impl SessionV2 {
     }
 
     pub fn kv_trim(&mut self, positions: i64) -> Result<(), Error> {
+        if positions < 0 {
+            return Err(Error::Operation(1));
+        }
+        let checkpoint = std::mem::take(&mut self.checkpoint);
         let rc = unsafe { tachylite_v2_kv_trim(self.native, positions) };
         if rc != 0 {
             return Err(Error::Operation(rc));
         }
-        if (positions as usize) < self.checkpoint.len() {
-            self.checkpoint.truncate(positions.max(0) as usize);
+        if positions as u64 >= checkpoint.len() as u64 {
+            self.checkpoint = checkpoint;
         }
         Ok(())
     }
@@ -618,7 +626,11 @@ impl SessionV2 {
             .collect();
         let gpu = raw.expert_hits;
         let ssd = raw.expert_files;
-        let ram = raw.expert_lookups.saturating_sub(gpu).saturating_sub(ssd).max(0);
+        let ram = raw
+            .expert_lookups
+            .saturating_sub(gpu)
+            .saturating_sub(ssd)
+            .max(0);
         Ok(TelemetryV2 {
             arch: self.info.arch.clone(),
             context_size: self.info.context_size,
@@ -644,6 +656,7 @@ struct FamilyFlags {
     prefill: bool,
     ple_io: bool,
     drafter: bool,
+    deepseek41: bool,
 }
 
 impl FamilyFlags {
@@ -660,6 +673,7 @@ impl FamilyFlags {
             prefill: qwen4,
             ple_io: qwen4 || matches!(family.as_str(), "deepseek41" | "hy4flash"),
             drafter: qwen4,
+            deepseek41: family == "deepseek41",
         }
     }
 }
@@ -728,8 +742,10 @@ where
     {
         return Err(Error::UnpinnedDevice);
     }
+    let mut gpu_bytes = 0u64;
     for (ordinal, uuid) in gpu_uuids.iter().enumerate() {
-        crate::cuda::verify_device_at(uuid, ordinal as i32)?;
+        let device = verify_device_at(uuid, ordinal as i32)?;
+        gpu_bytes = gpu_bytes.saturating_add(device.dedicated_vram_bytes);
     }
 
     if LOADER_USED.swap(true, Ordering::AcqRel) {
@@ -765,7 +781,9 @@ where
     if let Some(reserve) = options.vram_reserve_mib {
         args_owned.extend(["--vram-reserve-mib".into(), reserve.to_string()]);
     }
-    if let Some(ram_reserve) = options.ram_reserve_mib {
+    if let Some(ram_reserve) =
+        host_memory::select(options.ram_reserve_mib, family.deepseek41, gpu_bytes)
+    {
         args_owned.extend(["--ram-reserve-mib".into(), ram_reserve.to_string()]);
     }
     if let Some(spec) = options.spec {
@@ -774,9 +792,13 @@ where
         match options.draft_mode {
             DraftModeV2::Off => args_owned.extend(["--spec".into(), "0".into()]),
             DraftModeV2::Auto => {}
-            DraftModeV2::Mtp if family.drafter => args_owned.extend(["--drafter".into(), "mtp".into()]),
+            DraftModeV2::Mtp if family.drafter => {
+                args_owned.extend(["--drafter".into(), "mtp".into()])
+            }
             DraftModeV2::Dspark => {}
-            DraftModeV2::Dflash2 if family.drafter => args_owned.extend(["--drafter".into(), "dflash2".into()]),
+            DraftModeV2::Dflash2 if family.drafter => {
+                args_owned.extend(["--drafter".into(), "dflash2".into()])
+            }
             // The other families pick the drafter inside their own pack.
             DraftModeV2::Mtp | DraftModeV2::Dflash2 => {}
         }
@@ -829,6 +851,40 @@ where
     }
 }
 
+fn checked_model_info(
+    raw: &RawModelInfo,
+    status: i32,
+    vocabulary: i32,
+    admitted_context: i32,
+) -> Result<ModelInfoV2, Error> {
+    if status != 0 {
+        return Err(Error::Setup(status));
+    }
+    if vocabulary <= 0
+        || raw.vocab_size != vocabulary
+        || raw.context_size <= 1
+        || admitted_context <= 1
+        || raw.max_window <= 0
+        || raw.arch[0] == 0
+        || !raw.arch.contains(&0)
+        || !raw.kv_precision.contains(&0)
+    {
+        return Err(Error::Setup(1));
+    }
+    let arch = unsafe { CStr::from_ptr(raw.arch.as_ptr()) };
+    let kv_precision = unsafe { CStr::from_ptr(raw.kv_precision.as_ptr()) };
+    let n_stop = (raw.n_stop_tokens.max(0) as usize).min(raw.stop_tokens.len());
+    Ok(ModelInfoV2 {
+        arch: arch.to_string_lossy().into_owned(),
+        kv_precision: kv_precision.to_string_lossy().into_owned(),
+        vocab_size: vocabulary,
+        context_size: raw.context_size.min(admitted_context),
+        max_window: raw.max_window,
+        drafter_active: raw.drafter_active != 0,
+        stop_tokens: raw.stop_tokens[..n_stop].to_vec(),
+    })
+}
+
 unsafe extern "C" fn ready<F, T>(context: *mut c_void, native: *mut c_void, vocabulary: i32) -> i32
 where
     F: FnOnce(&mut SessionV2) -> Result<T, Error>,
@@ -839,32 +895,11 @@ where
     };
     let mut raw_info = RawModelInfo::default();
     let info_rc = unsafe { tachylite_v2_model_info(native, &mut raw_info) };
-    let info = if info_rc == 0 {
-        let arch = unsafe { CStr::from_ptr(raw_info.arch.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        let kv_precision = unsafe { CStr::from_ptr(raw_info.kv_precision.as_ptr()) }
-            .to_string_lossy()
-            .into_owned();
-        let n_stop = (raw_info.n_stop_tokens.max(0) as usize).min(raw_info.stop_tokens.len());
-        ModelInfoV2 {
-            arch,
-            kv_precision,
-            vocab_size: raw_info.vocab_size.max(vocabulary),
-            context_size: raw_info.context_size.max(request.context),
-            max_window: raw_info.max_window.max(1),
-            drafter_active: raw_info.drafter_active != 0,
-            stop_tokens: raw_info.stop_tokens[..n_stop].to_vec(),
-        }
-    } else {
-        ModelInfoV2 {
-            arch: String::new(),
-            kv_precision: String::new(),
-            vocab_size: vocabulary,
-            context_size: request.context,
-            max_window: 1,
-            drafter_active: false,
-            stop_tokens: Vec::new(),
+    let info = match checked_model_info(&raw_info, info_rc, vocabulary, request.context) {
+        Ok(info) => info,
+        Err(error) => {
+            request.result = Some(Ok(Err(error)));
+            return 1;
         }
     };
     let mut session = SessionV2 {
@@ -879,7 +914,17 @@ where
     code
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "native-v2")))]
+#[path = "native_v2_tests.rs"]
+mod prefix_tests;
+
+#[cfg(all(test, not(feature = "native-v2")))]
+use prefix_tests::{ProbeError, verify_device_at};
+
+#[cfg(feature = "native-v2")]
+use crate::{ProbeError, cuda::verify_device_at};
+
+#[cfg(all(test, feature = "native-v2"))]
 mod family_flag_tests {
     use super::*;
 
@@ -907,7 +952,12 @@ mod family_flag_tests {
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(pack_architecture(&path).as_deref(), Some(architecture));
             let flags = FamilyFlags::for_model(&path);
-            assert_eq!((flags.kv, flags.prefill, flags.ple_io), (kv, prefill, ple_io), "{architecture}");
+            assert_eq!(flags.deepseek41, architecture == "deepseek41");
+            assert_eq!(
+                (flags.kv, flags.prefill, flags.ple_io),
+                (kv, prefill, ple_io),
+                "{architecture}"
+            );
         }
         let _ = std::fs::remove_dir_all(dir);
     }

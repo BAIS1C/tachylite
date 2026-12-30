@@ -6,6 +6,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "prefix_contract.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -94,6 +95,7 @@ struct BridgeSession {
     std::vector<uint8_t> checkpoint;
     int32_t checkpoint_pos = 0;
     std::vector<int32_t> cached_tokens;
+    bool unusable = false;
 };
 
 struct ActiveRun {
@@ -175,13 +177,15 @@ bool save_prefix(BridgeSession& bridge, int32_t pos) {
 }
 
 bool restore_prefix(BridgeSession& bridge, const int32_t* ids, int32_t pos) {
-    if (bridge.checkpoint_pos != pos) return false;
-    if (pos > static_cast<int32_t>(bridge.cached_tokens.size())) return false;
-    if (!std::equal(ids, ids + pos, bridge.cached_tokens.begin())) return false;
-    auto& session = *bridge.session;
-    if (session.running_bytes() == 0) {
-        return status_code(session.set_history(ids, pos)) == 0;
+    if (bridge.checkpoint.empty() ||
+        !tachylite::prefix::match_and_bound(bridge.cached_tokens, ids, pos, bridge.checkpoint_pos)) {
+        return false;
     }
+
+    // A failed or interrupted donor restore can have changed running state.
+    // Only an ordinary position or token mismatch can fall back to cold prefill.
+    bridge.unusable = true;
+    auto& session = *bridge.session;
     basalt::core::RunningState state;
     if (status_code(session.running_state(pos, false, state)) != 0 ||
         state.bytes() != bridge.checkpoint.size()) {
@@ -192,8 +196,12 @@ bool restore_prefix(BridgeSession& bridge, const int32_t* ids, int32_t pos) {
         std::fprintf(stderr, "Tachylite v2 checkpoint restore: %s\n", error.c_str());
         return false;
     }
-    return status_code(session.running_restored(pos, bridge.checkpoint.data())) == 0 &&
-           status_code(session.set_history(ids, pos)) == 0;
+    if (status_code(session.running_restored(pos, bridge.checkpoint.data())) != 0 ||
+        status_code(session.set_history(ids, pos)) != 0) {
+        return false;
+    }
+    bridge.unusable = false;
+    return true;
 }
 
 void copy_cstr(char* dst, size_t cap, const std::string& src) {
@@ -400,7 +408,7 @@ int tachylite_session(
             bridge.stop_tokens.push_back(static_cast<int32_t>(eos));
         }
     }
-    load_tokenizer(bridge);
+    if (!load_tokenizer(bridge)) return 1;
 
     return g_active_run->ready(g_active_run->context, &bridge, bridge.vocab_size);
 }
@@ -583,23 +591,18 @@ __declspec(dllexport) int32_t tachylite_v2_prepare_chat(
     size_t* checkpoint_bytes
 ) noexcept {
     try {
-        if (!raw || !cached || !checkpoint_bytes || count < 0 || reuse < 0 || reuse > count) return 1;
+        if (!raw || !cached || !checkpoint_bytes || (count > 0 && !ids) ||
+            !tachylite::prefix::valid_boundaries(count, reuse, boundaries, n_boundaries)) return 1;
         auto& bridge = *static_cast<BridgeSession*>(raw);
+        if (bridge.unusable) return 1;
         auto& session = *bridge.session;
-        bool is_boundary = reuse == 0 || reuse == count;
-        int32_t previous = 0;
-        for (size_t i = 0; i < n_boundaries; ++i) {
-            if (!boundaries || boundaries[i] <= previous || boundaries[i] >= count) return 1;
-            previous = boundaries[i];
-            is_boundary |= reuse == previous;
-        }
-        if (!is_boundary) return 1;
 
         *cached = 0;
         *checkpoint_bytes = 0;
         if (const int32_t rc = status_code(session.kv_back(count + 1)); rc != 0) return rc;
 
         const int32_t start = (reuse > 0 && restore_prefix(bridge, ids, reuse)) ? reuse : 0;
+        if (bridge.unusable) return 1;
         *cached = start;
         if (start == count && count > 0) {
             *checkpoint_bytes = bridge.checkpoint.size();
@@ -623,7 +626,11 @@ __declspec(dllexport) int32_t tachylite_v2_prepare_chat(
             pos = end;
         }
 
-        bridge.cached_tokens.assign(ids, ids + count);
+        if (count == 0) {
+            bridge.cached_tokens.clear();
+        } else {
+            bridge.cached_tokens.assign(ids, ids + count);
+        }
         if (cache && count > 0 && !save_prefix(bridge, count)) {
             bridge.checkpoint.clear();
             bridge.checkpoint_pos = 0;
@@ -652,6 +659,7 @@ __declspec(dllexport) int32_t tachylite_v2_decode_step(
     try {
         if (!raw || !out_tokens || out_cap <= 0 || !out_count) return 1;
         auto& bridge = *static_cast<BridgeSession*>(raw);
+        if (bridge.unusable) return 1;
         auto& session = *bridge.session;
 
         const bool is_greedy = !sampling || sampling->greedy != 0 || sampling->temperature <= 0.0f;
@@ -738,7 +746,9 @@ __declspec(dllexport) int32_t tachylite_v2_kv_trim(void* raw, int64_t positions)
     try {
         if (!raw || positions < 0) return 1;
         auto& bridge = *static_cast<BridgeSession*>(raw);
+        if (bridge.unusable) return 1;
         auto& session = *bridge.session;
+        bridge.unusable = true;
         (void) session.trim_kv(positions);
         session.kv_trim(positions);
         session.kv_room_take();
@@ -750,6 +760,7 @@ __declspec(dllexport) int32_t tachylite_v2_kv_trim(void* raw, int64_t positions)
             bridge.checkpoint.clear();
             bridge.checkpoint_pos = 0;
         }
+        bridge.unusable = false;
         return 0;
     } catch (...) {
         return 1;

@@ -5,7 +5,7 @@ members = ["tachylite-core", "tachylite-residency", "tachylite-backend-api", "ta
 [workspace.package]
 edition = "2024"
 version = "0.1.50"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 
 [workspace.dependencies]
