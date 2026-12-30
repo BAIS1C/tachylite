@@ -4,11 +4,17 @@ Tachylite is a standalone Rust inference runtime for local LLMs, licensed under 
 
 ## RTX 5090 qualification
 
-[Measurements, prompt lengths and test limits](docs/benchmarks/2026-12-30-rtx5090/README.md) · [Run the standalone tests](tools/qualification/README.md)
+![Original Tachylite RTX 5090 benchmark, 256 output tokens. Qwen4 Python reached a median of 439.8 tokens per second with DFlash-2.](docs/benchmarks/2026-12-30-rtx5090/Tachylite.svg)
+
+The original run generated **256 tokens** per request. The follow-up below generated **512 tokens** and tested drafting off and on with the same prompts. Each figure reports the median of five timed runs. Compare the two settings within each row.
+
+![Paired RTX 5090 benchmark, 512 output tokens. Qwen4 Python reached 307.6 tokens per second with drafting off and 539.3 with DFlash-2.](docs/benchmarks/2026-12-30-rtx5090/paired512/Tachylite.svg)
+
+[248K filled-context test](docs/benchmarks/2026-12-30-rtx5090/paired248k/Tachylite.svg) · [Measurements, prompt lengths and test limits](docs/benchmarks/2026-12-30-rtx5090/README.md) · [Run the standalone tests](tools/qualification/README.md)
 
 Qwen4-35B-A3B and Muse-Glimmer 1.5 30B completed real GGUF chat and tool calls on one Windows RTX 5090. The tests cover DFlash-2, cache precision, JSON and streaming responses. Separate instrumented builds tested CUDA Graphs. The DeepSeek V4.1 Flash native test covers loading, cache reuse, trimming and a two-token response.
 
-The next performance target is long-context drafting. At 248,011 to 248,012 input tokens, Qwen4 with INT8 KV decoded at 73.17 tok/s with drafting off and 64.84 tok/s with DFlash-2. We are testing shorter draft windows and a fallback to ordinary decoding when verification costs more than it saves.
+**Our next target is long-context decoding.** At 248,011 to 248,012 input tokens, Qwen4 with INT8 KV decoded at 73.17 tok/s with drafting off and 64.84 tok/s with DFlash-2. We plan to test shorter draft windows and switch drafting off when verification costs more than it saves.
 
 ## Architecture
 
